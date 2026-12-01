@@ -130,6 +130,7 @@ case ${1-} in
 	# starts one as before.
 	[ -e /usr/lib/kw-distro ] && [ -c /dev/kwshm ] && has link-on-demand || exit 0
 	user=
+	[ ! -s /run/kw-default-user ] || read -r user < /run/kw-default-user
 	read -r c < /proc/cmdline
 	for w in $c; do case $w in kw.user=*) user=${w#kw.user=} ;; esac; done
 	[ -n "$user" ] && $bb id -u "$user" >/dev/null 2>&1 || user=user

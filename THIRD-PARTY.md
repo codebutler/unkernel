@@ -138,3 +138,9 @@ among them [wland](https://github.com/pithings/wland) (MPL-2.0 AND MIT;
 source in that repository and its npm package),
 [wterm](https://wterm.dev/) (Apache-2.0), React (MIT) and the Geist fonts
 (SIL Open Font License 1.1).
+
+The optional desktop services in the base layer use the sources and toolchains
+listed in guest/yore/README.md. The notifier statically links GLib and
+GdkPixbuf (LGPL-2.1-or-later). The X11 bridge links the X.Org and XCB client
+libraries (MIT/X11). guest/yore/build.sh contains the compile and relink
+commands for these programs.

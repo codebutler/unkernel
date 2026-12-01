@@ -45,6 +45,11 @@ m tmpfs /dev/shm nosuid,nodev,mode=1777
 [ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
 for f in 0:stdin 1:stdout 2:stderr; do [ -e /dev/${f#*:} ] || ln -s /proc/self/fd/${f%:*} /dev/${f#*:}; done
 mkdir -p -m 1777 /run/lock
+# Desktop identity must precede wland's user selection and kwtty login.
+if [ -f /etc/debian_version ]; then
+	read -r c < /proc/cmdline
+	case " $c " in *" yore.user="*|*" yore.host="*) /usr/lib/kw/yore/identity || exit 1 ;; esac
+fi
 h=
 IFS= read -r h 2>/dev/null < /etc/hostname
 case $h in '' | localhost | localhost.*) h=unkernel ;; esac

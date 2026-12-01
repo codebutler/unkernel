@@ -109,7 +109,7 @@ echo hvc0 > "$stage/etc/securetty"
 # The kw layer. Its directories are the merged root's where the distro has
 # the same ones (the top lower layer wins), so they are all 755.
 layer="$stage/kw/layer"
-mkdir -p "$layer"/{data,etc/profile.d,usr/bin,usr/sbin,usr/lib/kw}
+mkdir -p "$layer"/{data,mnt/yore,etc/profile.d,usr/bin,usr/sbin,usr/lib/kw}
 # The guest tools as one program, usr/bin/kwbox (guest/src/kwbox.c: one
 # libc for all; `kwbox TOOL ARGS`), each tool's source an object with its
 # main renamed. vtest-bridge is the guest GL forwarder (.agents/gl.md):

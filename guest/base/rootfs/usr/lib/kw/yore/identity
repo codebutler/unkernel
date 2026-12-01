@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Select the desktop account before the runtime starts user processes.
+
+set -efu
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+user=user host=
+for arg in $(cat /proc/cmdline); do
+	case $arg in
+	yore.user=*) user=${arg#*=} ;;
+	yore.host=*) host=${arg#*=} ;;
+	esac
+done
+case $user in ''|[!a-z]*|*[!a-z0-9-]*|*-) user=user ;; esac
+[ "${#user}" -le 32 ] || user=user
+current=$(getent passwd 1000 | cut -d: -f1)
+if getent passwd "$user" >/dev/null && [ "$user" != "$current" ]; then user=user; fi
+home=/home/$user
+if [ -z "$current" ]; then
+	useradd -u 1000 -m -s /bin/bash "$user"
+elif [ "$current" != "$user" ]; then
+	# After a system reset the home survives, but passwd comes from the image.
+	if [ -d "$home" ]; then
+		usermod -l "$user" -d "$home" "$current"
+	else
+		usermod -l "$user" -d "$home" -m "$current"
+	fi
+fi
+[ "$(id -u "$user")" = 1000 ]
+printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$user" > /etc/sudoers.d/kw-user.tmp
+chmod 440 /etc/sudoers.d/kw-user.tmp
+mv /etc/sudoers.d/kw-user.tmp /etc/sudoers.d/kw-user
+echo "$user" > /run/kw-default-user
+case $host in ''|-*|*-|*[!a-z0-9-]*) exit 0 ;; esac
+[ "${#host}" -le 63 ] || exit 0
+echo "$host" > /etc/hostname
+# Keep libc hostname lookups local (sudo resolves the current hostname).
+if grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
+	sed -i "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1	$host/" /etc/hosts
+else
+	printf '127.0.1.1\t%s\n' "$host" >> /etc/hosts
+fi
+hostname "$host"

@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Refresh stale package lists once the network has a default route.
+
+ip route show default | grep -q '^default' || exit 0
+lists=/var/lib/apt/lists
+if [ -d "$lists" ] && [ -n "$(find "$lists" -maxdepth 0 -mmin -10080)" ] &&
+   [ -n "$(find "$lists" -maxdepth 1 -name '*Release' -print -quit)" ]; then exit 0; fi
+exec apt-get -o Acquire::Retries=1 update

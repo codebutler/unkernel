@@ -481,7 +481,9 @@ static int find_account(const char *spec, struct account *a)
 	};
 	const char *s;
 
-	if (spec && !*spec)
+	if (spec && !*spec && access("/run/kw-default-user", F_OK) == 0)
+		pw = getpwuid(1000);
+	else if (spec && !*spec)
 		pw = getpwnam(DEFAULT_USER);
 	else if (spec) {
 		for (s = spec; *s >= '0' && *s <= '9'; s++)

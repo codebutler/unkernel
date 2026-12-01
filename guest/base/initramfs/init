@@ -68,9 +68,9 @@ base_shell() {
 	exec /bin/busybox init
 }
 
-mode=
+mode= reset=
 for a in $(cat /proc/cmdline); do
-	case $a in kw.root=*) mode=${a#kw.root=} ;; esac
+	case $a in kw.root=*) mode=${a#kw.root=} ;; yore.reset=system) reset=1 ;; esac
 done
 case $mode in
 '' | initramfs | base) ;;
@@ -150,6 +150,18 @@ data_upper() {
 		say "kw-overlay: starting over from the image; the previous changes are in $old"
 	fi
 	mkdir -p "$st/upper" "$st/work"
+	if [ -n "$reset" ]; then
+		for d in /data/distros "$st" "$st/upper" "$st/work"; do
+			[ ! -L "$d" ] || { safe "unsafe reset directory $d"; return; }
+		done
+		for d in "$st/upper" "$st/work"; do
+			for entry in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+				[ "$entry" != "$st/upper/home" ] || continue
+				rm -rf "$entry" || { safe "cannot reset $entry"; return; }
+			done
+		done
+		syncdata
+	fi
 	was=$(cat "$st/lower" 2>/dev/null)
 	if [ "$was" != "$img" ]; then
 		if [ -n "$was" ]; then
