@@ -107,6 +107,8 @@ export interface ExitResult {
  * the guest go through Kernel.receiveFrame().
  */
 export interface NetDevice {
+	/** Accept partially checksummed and TSO frames. Defaults to true for existing backends. Set false for wire-ready Ethernet frames. */
+	offload?: boolean;
 	/** The guest's MAC address (6 bytes). */
 	mac?: Uint8Array;
 	/** Called once when the guest's driver initialises. */
@@ -764,7 +766,7 @@ export class Kernel {
 				k.netMac = (net.mac ?? new Uint8Array(6)).slice(0, 6);
 				k.u8().set(k.netMac, Number(mac));
 				net.attach?.(k);
-				return 0n;
+				return net.offload === false ? 1n : 0n;
 			},
 			wasm_driver_net_send(buf: bigint, len: bigint): bigint {
 				const p = Number(buf);

@@ -384,6 +384,11 @@ await createKernel({ net: directBackend() });                       // Node: hos
 await createKernel({ net: wispBackend("wss://wisp.example/") });    // anywhere: your Wisp proxy
 ```
 
+In inline mode, a raw Ethernet device can set `offload: false` to receive
+frames with completed transport checksums and TCP segments sized to the guest
+MTU. Omitting the option keeps the existing checksum and segmentation offloads
+enabled, as used by the built-in network stack.
+
 Networking is off unless you pass `net`. Any object with `connect` and
 `lookup` methods can carry the guest's TCP and DNS (and with a `udp`
 method its UDP), so you can write your own backend; `directBackend()` and

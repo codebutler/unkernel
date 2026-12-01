@@ -5,6 +5,7 @@
 //
 //   node --test test/net.test.ts
 import test from "node:test";
+import { Kernel } from "../js/core/kernel.ts";
 import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
 import { createServer as createHttpServer } from "node:http";
@@ -1069,4 +1070,14 @@ test("exit node: a RemoteTunnel claims 0.0.0.0/0, routes it only while the exit 
 	rt.configure({ ...base, claims: ["100.64.0.0/10"], routes: ["100.64.0.7/32"] });
 	assert.equal(rt.routesIPv4(ip4("93.184.215.14")), false);
 	assert.equal(rt.exitDNS, null);
+});
+
+test("raw device transmits complete frames only when requested", () => {
+	const module = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+	for (const offload of [undefined, true, false]) {
+		const kernel = new Kernel({ module, write() {}, net: { offload, send() {} } });
+		kernel.memory = new WebAssembly.Memory({ initial: 1 });
+		const init = kernel.netImports().wasm_driver_net_init as (mac: bigint) => bigint;
+		assert.equal(init(0n), offload === false ? 1n : 0n);
+	}
 });

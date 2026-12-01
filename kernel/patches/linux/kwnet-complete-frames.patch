@@ -1,0 +1,39 @@
+From 45f55130d5e77f801862829490bd111d715ce2b7 Mon Sep 17 00:00:00 2001
+From: Eric Butler <eric@codebutler.com>
+Date: Tue, 1 Dec 2026 14:35:58 -0500
+Subject: [PATCH] kwnet: allow host to request complete transmit frames
+
+---
+ drivers/net/kwnet.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/kwnet.c b/drivers/net/kwnet.c
+index 3ca58cbfa..1ed185a10 100644
+--- a/drivers/net/kwnet.c
++++ b/drivers/net/kwnet.c
+@@ -194,7 +194,10 @@ static int __init kwnet_init(void)
+ 	u8 mac[ETH_ALEN];
+ 	int err;
+ 
+-	if (wasm_driver_net_init(mac) < 0) {
++	/* Legacy hosts return zero and accept checksum and TSO offload. */
++	long features = wasm_driver_net_init(mac);
++
++	if (features < 0) {
+ 		pr_info("kwnet: no host network\n");
+ 		return 0;
+ 	}
+@@ -211,7 +214,9 @@ static int __init kwnet_init(void)
+ 	}
+ 
+ 	dev->netdev_ops = &kwnet_ops;
+-	dev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_TSO;
++	dev->hw_features = NETIF_F_SG;
++	if (!(features & BIT(0)))
++		dev->hw_features |= NETIF_F_HW_CSUM | NETIF_F_TSO;
+ 	dev->features = dev->hw_features | NETIF_F_RXCSUM;
+ 	dev->max_mtu = 65535 - ETH_HLEN - 4;
+ 	dev->mtu = clamp_t(unsigned int, mtu, ETH_MIN_MTU, dev->max_mtu);
+-- 
+2.51.2
+
