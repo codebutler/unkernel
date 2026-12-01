@@ -13,28 +13,53 @@
 
 set -eu
 dir=/usr/lib/kw/yore
+logs=/run/kw-guest-services
+
+# Keep the first 64 KiB of the latest run. Drain excess bytes so a noisy
+# agent continues to serve even after reaching the per-file limit.
+capture() {
+	{ head -c 65536; cat >/dev/null; } > "$logs/$1.log"
+}
+
+supervise() (
+	agent=$1
+	delay=1
+	while :; do
+		read -r up rest < /proc/uptime
+		start=${up%.*}
+		runuser -u "$user" -- "$dir/$agent" 2>&1 | capture "$agent"
+		read -r up rest < /proc/uptime
+		[ $(( ${up%.*} - start )) -lt 60 ] || delay=1
+		sleep "$delay"
+		delay=$((delay * 2))
+		[ "$delay" -le 60 ] || delay=60
+	done
+)
+
 case ${1:-} in
 start)
+	read -r cmdline < /proc/cmdline
+	case " $cmdline " in *" yore.user="*|*" yore.host="*) ;; *) exit 0 ;; esac
 	[ -s /run/kw-default-user ] || exit 0
 	user=$(cat /run/kw-default-user)
-	mkdir /run/kw-guest-services 2>/dev/null || exit 0
+	mkdir "$logs" 2>/dev/null || exit 0
 	install -d -m 700 -o "$user" -g "$(id -g "$user")" /run/user/1000
 	export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
-	dbus-uuidgen --ensure
-	runuser -u "$user" -- dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --fork
-	for agent in ninepd guest-status-notifier x11-tray-bridge; do
-		[ -x "$dir/$agent" ] || continue
-		# Refresh DISPLAY on each attempt as Xwayland starts on demand.
-		runuser -u "$user" -- sh -c '
-			while :; do
-				(
-					. /etc/profile.d/kw-wayland.sh
-					case $1 in */x11-tray-bridge) [ -n "${DISPLAY:-}" ] || exit 0 ;; esac
-					exec "$1"
-				)
-				sleep 2
-			done' sh "$dir/$agent" </dev/null >"/run/kw-guest-services/$agent.log" 2>&1 &
-	done
-	(while :; do "$dir/apt-refresh" || :; sleep 3600; done) </dev/null >/run/kw-guest-services/apt.log 2>&1 &
+	supervise ninepd </dev/null >/dev/null 2>&1 &
+	if dbus-uuidgen --ensure && runuser -u "$user" -- dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --fork; then
+		supervise guest-status-notifier </dev/null >/dev/null 2>&1 &
+	fi
+	# The relay publishes the local display number once the X server is ready.
+	if [ -z "${DISPLAY:-}" ] && [ -r "$XDG_RUNTIME_DIR/wayland-0.x11" ]; then
+		read -r DISPLAY < "$XDG_RUNTIME_DIR/wayland-0.x11" || :
+	fi
+	case ${DISPLAY:-} in
+	:[0-9]*)
+		if [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ]; then
+			export DISPLAY
+			supervise x11-tray-bridge </dev/null >/dev/null 2>&1 &
+		fi ;;
+	esac
+	(while :; do "$dir/apt-refresh" 2>&1 | capture apt; sleep 3600; done) </dev/null >/dev/null 2>&1 &
 	;;
 esac

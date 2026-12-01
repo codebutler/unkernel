@@ -33,6 +33,7 @@
  *   NINEPD_PORT     — override the vsock port (default 1025).
  *   NINEPD_ONESHOT  — serve one connection then exit (tests). */
 #define _GNU_SOURCE /* DT_* dirent types, strdup, pread under musl + glibc */
+#include "reconnect.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -717,16 +718,18 @@ int main(void) {
   if (root && *root) serve_root = root;
   int oneshot = getenv("NINEPD_ONESHOT") != NULL;
   for (int i = 0; i < MAX_FIDS; i++) fids[i].fd = -1;
+  struct reconnect retry = {0};
   for (;;) {
     int sock = connect_out();
     if (sock < 0) {
       if (oneshot) return 1;
-      sleep(2); /* pc not listening yet (or gone) — keep dialing */
+      sleep(reconnect_delay(&retry));
       continue;
     }
+    retry.connected_at = monotonic_seconds();
     serve(sock);
     close(sock);
     if (oneshot) return 0;
-    sleep(1); /* brief backoff, then offer the mount again */
+    sleep(reconnect_delay(&retry));
   }
 }

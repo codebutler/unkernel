@@ -1,6 +1,7 @@
 /* Guest session-bus SNI watcher. It projects item state to Yore over vsock;
  * D-Bus method calls and app ownership stay inside the guest. */
 #define _GNU_SOURCE
+#include "reconnect.h"
 #include <gio/gio.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <errno.h>
@@ -139,6 +140,15 @@ static uint32_t read32(const uint8_t *in) {
          ((uint32_t)in[2] << 16) | ((uint32_t)in[3] << 24);
 }
 
+static struct reconnect retry;
+static guint retry_timer;
+static gboolean connect_host(gpointer data);
+
+static void retry_host(void) {
+  if (bus && !retry_timer)
+    retry_timer = g_timeout_add_seconds(reconnect_delay(&retry), connect_host, NULL);
+}
+
 static void close_host(void) {
   if (host_watch_id) {
     g_source_remove(host_watch_id);
@@ -147,6 +157,7 @@ static void close_host(void) {
   if (host_fd >= 0) close(host_fd);
   host_fd = -1;
   host_input_size = 0;
+  retry_host();
 }
 
 static gboolean write_all(int fd, const uint8_t *bytes, size_t length) {
@@ -769,17 +780,19 @@ static gboolean host_input_ready(GIOChannel *channel, GIOCondition condition,
 
 static gboolean connect_host(gpointer data) {
   (void)data;
-  if (host_fd >= 0 || !bus) return G_SOURCE_CONTINUE;
+  retry_timer = 0;
   int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
-  if (fd < 0) return G_SOURCE_CONTINUE;
+  if (fd < 0) { retry_host(); return G_SOURCE_REMOVE; }
   struct sockaddr_vm address = {0};
   address.svm_family = AF_VSOCK;
   address.svm_port = TRAY_PORT;
   address.svm_cid = VMADDR_CID_HOST;
   if (connect(fd, (struct sockaddr *)&address, sizeof address) < 0) {
     close(fd);
-    return G_SOURCE_CONTINUE;
+    retry_host();
+    return G_SOURCE_REMOVE;
   }
+  retry.connected_at = monotonic_seconds();
   host_fd = fd;
   GIOChannel *channel = g_io_channel_unix_new(fd);
   host_watch_id = g_io_add_watch(channel, G_IO_IN | G_IO_HUP | G_IO_ERR,
@@ -793,7 +806,7 @@ static gboolean connect_host(gpointer data) {
     }
   for (guint i = 0; i < notices->len && host_fd >= 0; ++i)
     publish_notice(g_ptr_array_index(notices, i));
-  return G_SOURCE_CONTINUE;
+  return G_SOURCE_REMOVE;
 }
 
 static void watcher_method(GDBusConnection *connection, const char *sender,
@@ -1030,11 +1043,14 @@ static void bus_acquired(GDBusConnection *connection, const char *name,
     "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
     "/org/freedesktop/DBus", NULL, G_DBUS_SIGNAL_FLAGS_NONE,
     name_owner_changed, NULL, NULL);
+  connect_host(NULL);
 }
 
 static void name_lost(GDBusConnection *connection, const char *name,
   gpointer data) {
   (void)name; (void)data;
+  bus = NULL;
+  g_clear_handle_id(&retry_timer, g_source_remove);
   close_host();
   if (connection && owner_signal_id)
     g_dbus_connection_signal_unsubscribe(connection, owner_signal_id);
@@ -1047,7 +1063,6 @@ static void name_lost(GDBusConnection *connection, const char *name,
   g_ptr_array_set_size(items, 0);
   g_ptr_array_set_size(notices, 0);
   g_hash_table_remove_all(notice_rates);
-  bus = NULL;
 }
 
 int main(void) {
@@ -1056,11 +1071,12 @@ int main(void) {
   notice_rates = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
   guint owner = g_bus_own_name(G_BUS_TYPE_SESSION, SNI_NAME,
     G_BUS_NAME_OWNER_FLAGS_NONE, bus_acquired, NULL, name_lost, NULL, NULL);
-  g_timeout_add_seconds(1, connect_host, NULL);
   GMainLoop *loop = g_main_loop_new(NULL, FALSE);
   g_main_loop_run(loop);
   g_main_loop_unref(loop);
   g_bus_unown_name(owner);
+  bus = NULL;
+  g_clear_handle_id(&retry_timer, g_source_remove);
   close_host();
   g_ptr_array_unref(items);
   g_ptr_array_unref(notices);

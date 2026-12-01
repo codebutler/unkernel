@@ -2,6 +2,7 @@
  * can dock here; the pixels and button events cross AF_VSOCK to Yore's Linux
  * tray bridge. No program names or client-specific behavior belong here. */
 #define _GNU_SOURCE
+#include "reconnect.h"
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -61,6 +62,8 @@ static Atom xembed_atom;
 static unsigned long alpha_mask;
 static struct icon icons[MAX_ICONS];
 static int host_fd = -1;
+static time_t next_connect;
+static struct reconnect retry;
 static uint8_t input[128];
 static size_t input_size;
 
@@ -106,6 +109,7 @@ static int write_all(int fd, const uint8_t *data, size_t length) {
 static void disconnect_host(void) {
   if (host_fd >= 0) close(host_fd);
   host_fd = -1;
+  next_connect = monotonic_seconds() + reconnect_delay(&retry);
   input_size = 0;
   for (int i = 0; i < MAX_ICONS; ++i) icons[i].announced = 0;
 }
@@ -273,15 +277,17 @@ static void read_host(void) {
 
 static void connect_host(void) {
   int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
-  if (fd < 0) return;
+  if (fd < 0) { disconnect_host(); return; }
   struct sockaddr_vm address = {0};
   address.svm_family = AF_VSOCK;
   address.svm_cid = VMADDR_CID_HOST;
   address.svm_port = TRAY_PORT;
   if (connect(fd, (struct sockaddr *)&address, sizeof address)) {
     close(fd);
+    disconnect_host();
     return;
   }
+  retry.connected_at = monotonic_seconds();
   host_fd = fd;
   for (int i = 0; i < MAX_ICONS; ++i) publish_icon(&icons[i]);
 }
@@ -363,7 +369,6 @@ int main(void) {
   XMapWindow(display, manager);
   XFlush(display);
 
-  time_t last_connect = 0;
   for (;;) {
     while (XPending(display)) {
       XEvent event;
@@ -382,11 +387,7 @@ int main(void) {
         return 1;
       }
     }
-    time_t now = time(NULL);
-    if (host_fd < 0 && now != last_connect) {
-      last_connect = now;
-      connect_host();
-    }
+    if (host_fd < 0 && monotonic_seconds() >= next_connect) connect_host();
     fd_set readers;
     FD_ZERO(&readers);
     int x_fd = ConnectionNumber(display);
@@ -394,6 +395,11 @@ int main(void) {
     int max_fd = x_fd;
     if (host_fd >= 0) { FD_SET(host_fd, &readers); if (host_fd > max_fd) max_fd = host_fd; }
     struct timeval timeout = { .tv_sec = 0, .tv_usec = 250000 };
+    if (host_fd < 0) {
+      time_t remaining = next_connect - monotonic_seconds();
+      timeout.tv_sec = remaining > 0 ? remaining : 0;
+      timeout.tv_usec = 0;
+    }
     int ready = select(max_fd + 1, &readers, NULL, NULL, &timeout);
     if (ready < 0 && errno != EINTR) return 1;
     if (host_fd >= 0 && FD_ISSET(host_fd, &readers)) read_host();

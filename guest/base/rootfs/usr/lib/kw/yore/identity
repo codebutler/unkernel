@@ -17,20 +17,35 @@ current=$(getent passwd 1000 | cut -d: -f1)
 if getent passwd "$user" >/dev/null && [ "$user" != "$current" ]; then user=user; fi
 home=/home/$user
 if [ -z "$current" ]; then
-	useradd -u 1000 -m -s /bin/bash "$user"
+	if [ -L "$home" ] || { [ -e "$home" ] && [ ! -d "$home" ]; }; then
+		echo "kw: cannot create uid 1000 with home $home" >&2
+		exit 1
+	fi
+	if command -v useradd >/dev/null; then
+		useradd -u 1000 -m -s /bin/bash "$user"
+	else
+		set -- -D -u 1000 -h "$home" -s /bin/bash
+		group=$(getent group 1000 | cut -d: -f1)
+		[ -z "$group" ] || set -- "$@" -G "$group"
+		/run/kw-lower/bin/adduser "$@" "$user"
+	fi
 elif [ "$current" != "$user" ]; then
 	# After a system reset the home survives, but passwd comes from the image.
-	if [ -d "$home" ]; then
+	if [ -L "$home" ] || { [ -e "$home" ] && [ ! -d "$home" ]; } || ! command -v usermod >/dev/null; then
+		echo "kw: cannot rename $current to $user; keeping the uid-1000 account" >&2
+		user=$current
+	elif [ -d "$home" ]; then
 		usermod -l "$user" -d "$home" "$current"
 	else
 		usermod -l "$user" -d "$home" -m "$current"
 	fi
 fi
 [ "$(id -u "$user")" = 1000 ]
+echo "$user" > /run/kw-default-user
+mkdir -p /etc/sudoers.d
 printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$user" > /etc/sudoers.d/kw-user.tmp
 chmod 440 /etc/sudoers.d/kw-user.tmp
 mv /etc/sudoers.d/kw-user.tmp /etc/sudoers.d/kw-user
-echo "$user" > /run/kw-default-user
 case $host in ''|-*|*-|*[!a-z0-9-]*) exit 0 ;; esac
 [ "${#host}" -le 63 ] || exit 0
 echo "$host" > /etc/hostname
