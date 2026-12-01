@@ -64,6 +64,9 @@ base id (`/kw/layer/usr/lib/kw-base`), `image` the image id from `NAME.id`.
   gain features: a distro image may meet a newer base, but an image from
   before kwbox (its init runs `/usr/bin/kwtty`) gets the base shell on a
   base with it, which says why (.agents/kernel/guest.md, Guest tools).
+- Put the session environment that graphical apps need in `/etc/profile.d`
+  and source it from the distro's `/etc/profile`. Yore starts detached apps
+  as the guest account with `sh -lc`, which reads POSIX login profiles.
 - Build scripts are `build.sh`, pins `pins.sh`; pins live next to their
   owner (`kernel/build.sh` keeps the kernel's and the toolchain's).
 - Builds are reproducible: an identical rebuild gives byte-identical
