@@ -27,8 +27,11 @@ start)
 		# Refresh DISPLAY on each attempt as Xwayland starts on demand.
 		runuser -u "$user" -- sh -c '
 			while :; do
-				. /etc/profile.d/kw-wayland.sh
-				"$1"
+				(
+					. /etc/profile.d/kw-wayland.sh
+					case $1 in */x11-tray-bridge) [ -n "${DISPLAY:-}" ] || exit 0 ;; esac
+					exec "$1"
+				)
 				sleep 2
 			done' sh "$dir/$agent" </dev/null >"/run/kw-guest-services/$agent.log" 2>&1 &
 	done
