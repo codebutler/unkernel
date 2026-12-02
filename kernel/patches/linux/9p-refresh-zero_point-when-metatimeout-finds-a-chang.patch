@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Butler <eric@codebutler.com>
+Date: Tue, 1 Dec 2026 22:00:31 -0500
+Subject: [PATCH] 9p: refresh zero_point when metatimeout finds a changed file
+
+netfs zero-fills reads at or beyond zero_point locally. zero_point starts
+at the inode size and a resize only ever lowers it, so after a refresh
+found that the file had grown on the server, reads of the new bytes past
+the old size returned zeros without reaching the server. A file first
+seen empty read back as all zeros. Set zero_point to the server size
+along with invalidating the cached pages.
+---
+ fs/9p/vfs_inode_dotl.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -982,6 +982,15 @@ int v9fs_refresh_inode_dotl(struct p9_fid *fid, struct inode *inode)
+ 	if (changed) {
+ 		v9inode->qid.version = st->qid.version;
+ 		invalidate_inode_pages2(inode->i_mapping);
++		/*
++		 * The server now has data up to its new size. netfs zero-fills
++		 * reads at or beyond zero_point without asking the server, and
++		 * zero_point only ever shrinks on a resize: a file first seen
++		 * empty would read back as zeros after it grew on the server.
++		 */
++		spin_lock(&inode->i_lock);
++		netfs_write_zero_point(inode, st->st_size);
++		spin_unlock(&inode->i_lock);
+ 	}
+ out:
+ 	kfree(st);

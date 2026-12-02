@@ -1567,6 +1567,20 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 			rw.rm("/moved.txt");
 		});
 
+		test("a file the guest has read grows on the host: an empty one, and one past its first page, read whole (not zero-filled)", async () => {
+			const tail = "TAIL-".repeat(4000);
+			rw.writeFile("/empty.txt", "");
+			rw.writeFile("/grow.txt", "x".repeat(5000));
+			assert.equal((await sh("wc -c < /mnt/rw/empty.txt; wc -c < /mnt/rw/grow.txt; cat /mnt/rw/grow.txt > /dev/null")).out, "0\n5000");
+			rw.writeFile("/empty.txt", "hello\n");
+			rw.writeFile("/grow.txt", "x".repeat(5000) + tail);
+			await pastWindow();
+			const r = await sh("cat /mnt/rw/empty.txt; tr -d '\\000' < /mnt/rw/grow.txt | wc -c; tail -c 10 /mnt/rw/grow.txt");
+			assert.equal(r.out, `hello\n${String(5000 + tail.length)}\nTAIL-TAIL-`);
+			rw.rm("/empty.txt");
+			rw.rm("/grow.txt");
+		});
+
 		test("within metatimeout's 1 s a repeated stat costs no round trip; the guest's own writes show at once on both sides", async () => {
 			const fs = new MemoryFs({ "f.txt": "one\n" });
 			const m = await k.vm.mount("/meta", fs);
