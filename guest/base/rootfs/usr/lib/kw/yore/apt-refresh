@@ -6,6 +6,8 @@ ip route show default | grep -q '^default' || exit 0
 lists=/var/lib/apt/lists
 if [ -d "$lists" ] && [ -n "$(find "$lists" -maxdepth 0 -mmin -10080)" ] &&
    [ -n "$(find "$lists" -maxdepth 1 -name '*Release' -print -quit)" ]; then exit 0; fi
-# Clear any Post-Invoke hook: an update must never touch the archive cache
-# a concurrent install is downloading into.
-exec apt-get -o Acquire::Retries=1 -o APT::Update::Post-Invoke::= update
+# The layer's /etc/apt/apt.conf.d/docker-clean replaces the container hook
+# that deleted the archive cache after an update, so this refresh no longer
+# touches the files a concurrent install is downloading. Other packages'
+# update hooks still run.
+exec apt-get -o Acquire::Retries=1 update
