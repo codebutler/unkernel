@@ -141,14 +141,22 @@ static void publish_icon(struct icon *icon) {
   XWindowAttributes attributes;
   if (!XGetWindowAttributes(display, icon->window, &attributes) ||
       attributes.map_state != IsViewable) return;
-  XImage *image = XGetImage(display, icon->window, 0, 0, ICON_SIZE,
-                            ICON_SIZE, AllPlanes, ZPixmap);
+  /* A client may keep its icon window smaller than the slot (GTK sizes its
+   * own). GetImage outside the window is BadMatch, so read what the window
+   * has and center it in the slot; the rest stays transparent. */
+  int width = attributes.width < ICON_SIZE ? attributes.width : ICON_SIZE;
+  int height = attributes.height < ICON_SIZE ? attributes.height : ICON_SIZE;
+  if (width <= 0 || height <= 0) return;
+  XImage *image = XGetImage(display, icon->window, 0, 0, (unsigned)width,
+                            (unsigned)height, AllPlanes, ZPixmap);
   if (!image) return;
   uint8_t pixels[PIXELS];
-  for (int y = 0; y < ICON_SIZE; ++y) {
-    for (int x = 0; x < ICON_SIZE; ++x) {
+  memset(pixels, 0, sizeof pixels);
+  int left = (ICON_SIZE - width) / 2, top = (ICON_SIZE - height) / 2;
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
       unsigned long color = XGetPixel(image, x, y);
-      size_t offset = ((size_t)y * ICON_SIZE + x) * 4;
+      size_t offset = ((size_t)(y + top) * ICON_SIZE + x + left) * 4;
       pixels[offset] = (uint8_t)component(color, image->red_mask);
       pixels[offset + 1] = (uint8_t)component(color, image->green_mask);
       pixels[offset + 2] = (uint8_t)component(color, image->blue_mask);
@@ -194,6 +202,24 @@ static void resize_manager(void) {
   XResizeWindow(display, manager, slots * ICON_SIZE, ICON_SIZE);
 }
 
+/* Leave the guest pointer away from the tray. A pointer resting on a docked
+ * icon makes its client show hover tooltips nobody asked for. Where the
+ * tray actually is depends on the X server's window placement (a rootless
+ * server may not keep the position this program asked for), so read it. */
+static void park_pointer(void) {
+  Window root = DefaultRootWindow(display), child;
+  int x = 0, y = 0;
+  if (!XTranslateCoordinates(display, manager, root, 0, 0, &x, &y, &child)) return;
+  int width = DisplayWidth(display, DefaultScreen(display));
+  int height = DisplayHeight(display, DefaultScreen(display));
+  XWindowAttributes attributes;
+  int tray_width = ICON_SIZE;
+  if (XGetWindowAttributes(display, manager, &attributes)) tray_width = attributes.width;
+  int px = x + tray_width / 2 < width / 2 ? width - 1 : 0;
+  int py = y + ICON_SIZE / 2 < height / 2 ? height - 1 : 0;
+  XTestFakeMotionEvent(display, DefaultScreen(display), px, py, CurrentTime);
+}
+
 static void remove_icon(Window window) {
   struct icon *icon = find_icon(window);
   if (!icon) return;
@@ -227,6 +253,7 @@ static void dock(Window window) {
   notice.xclient.data.l[1] = XEMBED_EMBEDDED_NOTIFY;
   notice.xclient.data.l[3] = manager;
   XSendEvent(display, window, False, NoEventMask, &notice);
+  park_pointer();
   XFlush(display);
   publish_icon(icon);
 }
@@ -237,20 +264,41 @@ static void button(Window window, int number, int x, int y) {
   /* GTK positions its own menu from the XEmbed window. Keep the embedder at
    * the clicked Yore tray coordinates, beneath the host taskbar, while its
    * Wayland popup opens above it. */
-  XMoveWindow(display, manager,
-              x - (int)(icon - icons) * ICON_SIZE - ICON_SIZE / 2,
-              y - ICON_SIZE / 2);
+  int left = x - (int)(icon - icons) * ICON_SIZE - ICON_SIZE / 2;
+  int top = y - ICON_SIZE / 2;
+  /* The host's screen can be larger than the X screen; an embedder moved
+   * off the X screen puts its icons where no pointer can reach them. */
+  XWindowAttributes tray;
+  int tray_width = XGetWindowAttributes(display, manager, &tray) ? tray.width : ICON_SIZE;
+  int max_left = DisplayWidth(display, DefaultScreen(display)) - tray_width;
+  int max_top = DisplayHeight(display, DefaultScreen(display)) - ICON_SIZE;
+  if (left > max_left) left = max_left;
+  if (top > max_top) top = max_top;
+  if (left < 0) left = 0;
+  if (top < 0) top = 0;
+  XMoveWindow(display, manager, left, top);
   XSync(display, False);
+  /* Press where the icon actually is: a rootless server may place the tray
+   * elsewhere than asked. */
+  Window root = DefaultRootWindow(display), child;
+  XWindowAttributes attributes;
+  int cx = ICON_SIZE / 2, cy = ICON_SIZE / 2;
+  if (XGetWindowAttributes(display, icon->window, &attributes)) {
+    cx = attributes.width / 2;
+    cy = attributes.height / 2;
+  }
+  int px = x, py = y;
+  XTranslateCoordinates(display, icon->window, root, cx, cy, &px, &py, &child);
   /* XSendEvent marks its events synthetic; GTK tray widgets can ignore them,
    * and the actual handler may live on a child of the docked XEmbed window.
    * XTEST injects normal pointer events through Xwayland hit testing. */
-  XTestFakeMotionEvent(display, DefaultScreen(display), x, y, CurrentTime);
+  XTestFakeMotionEvent(display, DefaultScreen(display), px, py, CurrentTime);
   XTestFakeButtonEvent(display, number, True, CurrentTime);
   XTestFakeButtonEvent(display, number, False, CurrentTime);
   /* The guest pointer is otherwise left over the docked icon indefinitely:
    * GTK opens a tooltip that can cover its own context menu. The host pointer
    * remains where the user put it; release the synthetic guest hover. */
-  XTestFakeMotionEvent(display, DefaultScreen(display), 0, 0, CurrentTime);
+  park_pointer();
   XFlush(display);
 }
 
@@ -365,6 +413,11 @@ int main(void) {
   unsigned long horizontal = 0;
   XChangeProperty(display, manager, orientation_atom, XA_CARDINAL, 32,
                   PropModeReplace, (unsigned char *)&horizontal, 1);
+  /* Clients that read it (GTK) draw their icon at the slot size. */
+  Atom icon_size_atom = XInternAtom(display, "_NET_SYSTEM_TRAY_ICON_SIZE", False);
+  unsigned long icon_size = ICON_SIZE;
+  XChangeProperty(display, manager, icon_size_atom, XA_CARDINAL, 32,
+                  PropModeReplace, (unsigned char *)&icon_size, 1);
   XSendEvent(display, root, False, StructureNotifyMask, &announce);
   XMapWindow(display, manager);
   XFlush(display);

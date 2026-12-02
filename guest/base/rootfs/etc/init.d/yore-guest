@@ -60,6 +60,8 @@ start)
 			supervise x11-tray-bridge </dev/null >/dev/null 2>&1 &
 		fi ;;
 	esac
-	(while :; do "$dir/apt-refresh" 2>&1 | capture apt; sleep 3600; done) </dev/null >/dev/null 2>&1 &
+	# Leave the first minute after boot to the user: a package install
+	# typed at the first prompt should not queue behind a list refresh.
+	(sleep 60; while :; do "$dir/apt-refresh" 2>&1 | capture apt; sleep 3600; done) </dev/null >/dev/null 2>&1 &
 	;;
 esac

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// unkernel: replaces the container image's docker-clean. Its Post-Invoke
+// hooks delete /var/cache/apt/archives/*.deb and partial/*.deb after every
+// dpkg run and every `apt-get update`. A desktop keeps its package cache,
+// and a background update must not delete the files a concurrent install
+// is still downloading ("rename failed, No such file or directory").
