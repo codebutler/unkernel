@@ -3,7 +3,8 @@
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # The Debian distro image: vendor/build/distro/debian.erofs and debian.ext4
 # (guest/lib/image.sh), the read-only root that the base initramfs mounts
-# under the root overlay: the debian:trixie-slim arm64 root file system,
+# under the root overlay: the debian:trixie-slim arm64 root file system
+# (or debian:unstable-slim with KW_DEBIAN_SUITE=sid, pins.sh),
 # Debian's own builds, with apt and debconf set up for a slow CPU and
 # nobody at the prompt, and a bash PID 1. The kw guest tools and the
 # runtime its init calls (/usr/lib/kw/: mounts, network by DHCP, welcome,
@@ -140,9 +141,11 @@ EOF
 # mtime apt sets from the server's Last-Modified (mktree.py --keep-mtime
 # keeps it). A later apt-get update sees them as its own: Hit for an
 # unchanged suite, a normal replacement otherwise.
-grep -qxF "# http://snapshot.debian.org/archive/debian/$DEBIAN_LISTS_SNAPSHOT" "$stage/etc/apt/sources.list.d/debian.sources" &&
-	grep -qxF "# http://snapshot.debian.org/archive/debian-security/$DEBIAN_LISTS_SNAPSHOT" "$stage/etc/apt/sources.list.d/debian.sources" ||
-	{ echo "debian: debian.sources does not name the snapshot $DEBIAN_LISTS_SNAPSHOT (DEBIAN_LISTS_SNAPSHOT in pins.sh)" >&2; exit 1; }
+# Every archive of the pinned lists (sid has no debian-security).
+for archive in $(awk 'NF { print $1 }' <<< "$DEBIAN_LISTS" | sort -u); do
+	grep -qxF "# http://snapshot.debian.org/archive/$archive/$DEBIAN_LISTS_SNAPSHOT" "$stage/etc/apt/sources.list.d/debian.sources" ||
+		{ echo "debian: debian.sources does not name the snapshot $DEBIAN_LISTS_SNAPSHOT of $archive (pins.sh)" >&2; exit 1; }
+done
 lz4=$("$here/tools/apt-lz4.sh")
 lists="$stage/var/lib/apt/lists"
 keyring="$stage/usr/share/keyrings/debian-archive-keyring.pgp"
@@ -178,18 +181,18 @@ done <<< "$DEBIAN_LISTS"
 
 # --- command not found: the command -> package map ----------------------------
 # /usr/lib/kw-commands for kw-apt-install (rootfs/usr/local/sbin), from
-# trixie main's Contents files at the same snapshot (DEBIAN_CONTENTS in
+# the suite's main Contents files at the same snapshot (DEBIAN_CONTENTS in
 # pins.sh), limited to the packages of its Packages list (tools/commands.py).
 # 1.1 MiB, ~0.3 MiB in the erofs image (2026-11-19).
 contents=()
 while read -r path sum; do
 	[ -n "$path" ] || continue
-	file="$dl/debian-lists/$DEBIAN_LISTS_SNAPSHOT/debian/trixie/$path"
-	fetch_verified "https://snapshot.debian.org/archive/debian/$DEBIAN_LISTS_SNAPSHOT/dists/trixie/$path" "$file" "$sum"
+	file="$dl/debian-lists/$DEBIAN_LISTS_SNAPSHOT/debian/$DEBIAN_SUITE/$path"
+	fetch_verified "https://snapshot.debian.org/archive/debian/$DEBIAN_LISTS_SNAPSHOT/dists/$DEBIAN_SUITE/$path" "$file" "$sum"
 	contents+=("$file")
 done <<< "$DEBIAN_CONTENTS"
 python3 -I "$here/tools/commands.py" \
-	<(xz -dc "$dl/debian-lists/$DEBIAN_LISTS_SNAPSHOT/debian/trixie/main/binary-arm64/Packages.xz") \
+	<(xz -dc "$dl/debian-lists/$DEBIAN_LISTS_SNAPSHOT/debian/$DEBIAN_SUITE/main/binary-arm64/Packages.xz") \
 	"${contents[@]}" > "$stage/usr/lib/kw-commands"
 grep -qx 'rg ripgrep' "$stage/usr/lib/kw-commands" ||
 	{ echo "debian: /usr/lib/kw-commands has no rg -> ripgrep" >&2; exit 1; }
@@ -277,7 +280,10 @@ else
 	if [ "${KW_DEBIAN_APT_CACHE:-1}" = 0 ]; then
 		echo "debian: KW_DEBIAN_APT_CACHE=0: no apt cache in the image" >&2
 	else
-		script+='; apt-cache gencaches; [ ! -e /var/cache/apt/pkgcache.bin ]'
+		# The kw layer's docker-clean (guest/base/rootfs) shadows the
+		# image's and leaves pkgcache.bin on: only srcpkgcache.bin is
+		# taken, so drop the other.
+		script+='; apt-cache gencaches; rm -f /var/cache/apt/pkgcache.bin'
 		gets+=(--get /var/cache/apt/srcpkgcache.bin="$distro_out/$gen.srcpkgcache.bin")
 	fi
 	script+="; apt-get install -qq --print-uris --no-install-recommends $DEBIAN_PACKAGES > /tmp/kw-uris"
