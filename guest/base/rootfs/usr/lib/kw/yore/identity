@@ -3,9 +3,17 @@
 # Select the desktop account before the runtime starts user processes.
 
 set -efu
-export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C PATH=${KW_IDENTITY_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+cmdline_file=${KW_PROC_CMDLINE:-/proc/cmdline}
+default_user_file=${KW_DEFAULT_USER_FILE:-/run/kw-default-user}
+sudoers_dir=${KW_SUDOERS_DIR:-/etc/sudoers.d}
+hostname_file=${KW_HOSTNAME_FILE:-/etc/hostname}
+hosts_file=${KW_HOSTS_FILE:-/etc/hosts}
+subuid_file=${KW_SUBUID_FILE:-/etc/subuid}
+subgid_file=${KW_SUBGID_FILE:-/etc/subgid}
+home_root=${KW_HOME_ROOT:-/home}
 user=user host=
-for arg in $(cat /proc/cmdline); do
+for arg in $(cat "$cmdline_file"); do
 	case $arg in
 	yore.user=*) user=${arg#*=} ;;
 	yore.host=*) host=${arg#*=} ;;
@@ -15,14 +23,19 @@ case $user in ''|[!a-z]*|*[!a-z0-9-]*|*-) user=user ;; esac
 [ "${#user}" -le 32 ] || user=user
 current=$(getent passwd 1000 | cut -d: -f1)
 if getent passwd "$user" >/dev/null && [ "$user" != "$current" ]; then user=user; fi
-home=/home/$user
+home=$home_root/$user
 if [ -z "$current" ]; then
 	if [ -L "$home" ] || { [ -e "$home" ] && [ ! -d "$home" ]; }; then
 		echo "kw: cannot create uid 1000 with home $home" >&2
 		exit 1
 	fi
 	if command -v useradd >/dev/null; then
-		useradd -u 1000 -m -s /bin/bash "$user"
+		group=$(getent group 1000 | cut -d: -f1)
+		if [ -n "$group" ]; then
+			useradd -u 1000 -g "$group" -m -s /bin/bash "$user"
+		else
+			useradd -u 1000 -m -s /bin/bash "$user"
+		fi
 	else
 		set -- -D -u 1000 -h "$home" -s /bin/bash
 		group=$(getent group 1000 | cut -d: -f1)
@@ -41,18 +54,43 @@ elif [ "$current" != "$user" ]; then
 	fi
 fi
 [ "$(id -u "$user")" = 1000 ]
-echo "$user" > /run/kw-default-user
-mkdir -p /etc/sudoers.d
-printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$user" > /etc/sudoers.d/kw-user.tmp
-chmod 440 /etc/sudoers.d/kw-user.tmp
-mv /etc/sudoers.d/kw-user.tmp /etc/sudoers.d/kw-user
+# Keep the private primary group (gid 1000) aligned with the account name,
+# including on warm boots of disks renamed before this check existed.
+gid=$(id -g "$user")
+primary_group=$(getent group "$gid" | cut -d: -f1)
+if [ "$gid" = 1000 ] && [ -n "$primary_group" ] && [ "$primary_group" != "$user" ]; then
+	if ! command -v groupmod >/dev/null || getent group "$user" >/dev/null || ! groupmod -n "$user" "$primary_group"; then
+		echo "kw: cannot rename group $primary_group to $user; keeping $primary_group" >&2
+	fi
+fi
+if [ -n "$current" ] && [ "$current" != "$user" ]; then
+	case $current in
+	*[!a-zA-Z0-9_-]*) ;;
+	*)
+		for f in "$subuid_file" "$subgid_file"; do
+			if [ -f "$f" ] && grep -q "^${current}:" "$f" && ! grep -q "^${user}:" "$f"; then
+				sed "s/^${current}:/${user}:/" "$f" > "$f.tmp"
+				cat "$f.tmp" > "$f"
+				rm -f "$f.tmp"
+			fi
+		done
+		;;
+	esac
+fi
+echo "$user" > "$default_user_file"
+mkdir -p "$sudoers_dir"
+printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$user" > "$sudoers_dir/kw-user.tmp"
+chmod 440 "$sudoers_dir/kw-user.tmp"
+mv "$sudoers_dir/kw-user.tmp" "$sudoers_dir/kw-user"
 case $host in ''|-*|*-|*[!a-z0-9-]*) exit 0 ;; esac
 [ "${#host}" -le 63 ] || exit 0
-echo "$host" > /etc/hostname
+echo "$host" > "$hostname_file"
 # Keep libc hostname lookups local (sudo resolves the current hostname).
-if grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
-	sed -i "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1	$host/" /etc/hosts
+if grep -q '^127\.0\.1\.1[[:space:]]' "$hosts_file"; then
+	sed "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1	$host/" "$hosts_file" > "$hosts_file.tmp"
+	cat "$hosts_file.tmp" > "$hosts_file"
+	rm -f "$hosts_file.tmp"
 else
-	printf '127.0.1.1\t%s\n' "$host" >> /etc/hosts
+	printf '127.0.1.1\t%s\n' "$host" >> "$hosts_file"
 fi
 hostname "$host"
