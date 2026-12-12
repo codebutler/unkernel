@@ -35,8 +35,16 @@ template if missing).
   Nothing else on `/data` is read (a disk written by an earlier guest, with
   `/data/overlay`, keeps it untouched and starts with no changes).
   `/run/kw-base` describes the boot (`name=`, `image=`,
-  `upper=data|tmpfs|none`, `why=`, `state=`, `dev=`, `fstype=`) for
+  `upper=data|tmpfs|9p|none`, `why=`, `state=`, `dev=`, `fstype=`) for
   `kw-overlay`, `data-stop` and the page.
+- **Opt-in 9P root**: passing `kw.root9p=<aname>`, `kw.root=9p`,
+  `rootfstype=9p`, or `yore.root=9p` (when not `kw.root=base`) mounts the
+  host-served 9P2000.L root over vsock (`kwbox 9p`) directly onto `/mnt`
+  (optionally seeding an unseeded writable root from an attached `kwroot`
+  image + `/kw/layer` while preserving an existing non-empty `/home`, and
+  optionally mounting `yore.nixstore=<tag>` on `/mnt/nix/store`), sets
+  `upper=9p`, and switches via the same `pivot_root . run/kw-lower`
+  (never `switch_root`, so `/run/kw-lower/bin/busybox` stays available).
 - **Safe mode** is deterministic and for one boot: before the switch the
   merged root is checked (its `/bin/sh` runs under `chroot`, its init,
   `/usr/local/sbin/kw-init` or else `/sbin/init`, is executable and does

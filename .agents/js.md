@@ -1398,19 +1398,27 @@ parts that are easy to get wrong.
 ## Host file systems (`js/core/fs.ts`, `9p.ts`, `memfs.ts`, `mounts.ts`, `js/node/nodefs.ts`)
 
 - One 9P2000.L server per VM on vsock port 564, started at the first
-  mount. Each mount is its own export with an attach name the server makes
-  up (`fs1`, `fs2`, ...) and exactly one guest connection: the first
-  connection that attaches to an export owns it for the export's life,
-  and a Tattach naming it from any other connection fails with EBUSY,
-  also after the owner ended (the mount is then gone anyway). The owner's
-  own later Tattaches (the kernel attaches again for each uid it acts as)
-  work. An unknown name fails Tattach with ENOENT, and so does a later
-  Tattach on a bound connection that names another export. One backend
-  mounted at two paths is two exports with a connection each. The guest's `kwbox 9p NAME DIR [ro]`
+  mount or before the kernel boots when `root9p` / `p9Exports` are given
+  (`MountTable.serveExports()`, before `Kernel.boot()` inline and before
+  posting `"boot"` in worker mode, so early `/init` `kwbox 9p` mounts
+  connect on the first attempt). Each runtime mount gets a generated
+  attach name (`fs1`, `fs2`, ...) bound for life to one connection;
+  explicitly named / raw exports (`add(fs, { name })`, `addRaw(name,
+  handler)`) refuse concurrent second connections with EBUSY but may
+  re-attach after a connection closes. Raw 9P2000.L handlers (`P9RawHandler`,
+  and `p9PortHandler(port)` for transferable `{ id, op: "frame", data }`
+  `MessagePort`s) forward frames directly without `Fs` re-encoding,
+  advertise up to `maxMsize` (default 512 KiB, capped at 4 MiB), send a
+  synthetic `Tversion` before the first forwarded `Tattach`, and rewrite
+  `Tattach.aname` when `attachAname` is set. Snapshots refuse while any
+  pre-boot 9P export is active (`MountTable.snapshotBlocker()`).
+  The guest's `kwbox 9p NAME DIR [ro | rw | -o OPT[,OPT...]]`
   (`guest/src/kw9p.c`) makes DIR (`mkdir -p`), refuses one that is
-  already a mount point (EBUSY), connects to CID 2 and mounts 9p with
-  `trans=fd` on the socket, source `kw9p:NAME`, and fixed options
-  `cache=readahead,metatimeout=1000,noxattr,access=client,msize=131072`.
+  already a mount point (EBUSY), connects to CID 2 (port 564 or `port=N`)
+  and mounts 9p with `trans=fd`, source `kw9p:NAME`, defaulting to
+  `cache=readahead,metatimeout=1000,noxattr,access=client,msize=131072`
+  and omitting `metatimeout` for non-`readahead` cache modes (`none`,
+  `loose`, `mmap`, `fscache`).
   It prints errors as `kw9p: what: text (errno N)` and the SDK maps N to a
   `MountError`. kwtty and kw9p are in the base's kw layer, so every
   distro and the base shell have them; a root without the base (a
@@ -1421,10 +1429,11 @@ parts that are easy to get wrong.
   object is a `{ fs, ... }` spec only when it has `fs` (an object) and
   nothing but option names, so a tree may contain a file or directory
   called `fs`.
-- The public types (`Fs`, `MemoryFs`, `FsError`, `MountError`, ...) carry
-  no protocol names and their doc comments no protocol terms; the server,
-  framing, the errno table and helpers are internal, and nothing with a
-  `P9` prefix is exported.
+- The general mount types (`Fs`, `MemoryFs`, `FsError`, `MountError`, ...)
+  stay protocol-neutral; the raw 9P2000.L root transport surface
+  (`P9_PORT`, `P9FrameAssembler`, `P9RawHandler`, `p9PortHandler`,
+  `serve9p`, `P9RootOption`, `P9ExportsOption`) is exported from
+  `js/core/index.ts` for host 9P root servers.
 - Lifetime: a guest `reboot` ends the kernel (exit 2) and its mounts with
   it; booting again with the same `mounts` mounts them again. A mount the
   guest unmounts by itself (its connection ends) becomes `mounted: false`

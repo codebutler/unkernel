@@ -45,6 +45,8 @@ status)
 		echo "root: the base shell ($(get why))"
 	elif [ "$ut" = data ]; then
 		echo "root: $booted, image $(get image); changes in $st/upper ($(size $st/upper))"
+	elif [ "$ut" = 9p ]; then
+		echo "root: ${booted:-9p} ($(get dev), fstype $(get fstype))"
 	else
 		echo "root: ${booted:-?}, image $(get image); changes in memory this boot ($(get why))"
 	fi

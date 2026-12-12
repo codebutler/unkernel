@@ -31,7 +31,7 @@
 // changes; a new one has its own content, which the guest sees within 1 s,
 // as any host change).
 
-import { P9_PORT, serve9p, type P9Export, type P9ExportSnapshot, type P9Server } from "./9p.ts";
+import { P9_PORT, p9PortHandler, serve9p, type P9Export, type P9ExportSnapshot, type P9MessagePortLike, type P9RawHandler, type P9Server } from "./9p.ts";
 import type { Fs } from "./fs.ts";
 import { MemoryFs, type FsTree } from "./memfs.ts";
 import { PtyError, execSubprocess, type ExecResult } from "./tty.ts";
@@ -39,6 +39,38 @@ import { VsockHost, type Vsock } from "./vsock.ts";
 
 /** A file system to mount: an Fs (MemoryFs, nodeFs(), your own) or a plain object tree (made a MemoryFs). */
 export type FsSource = Fs | FsTree;
+
+/** A backend for a pre-boot 9P2000.L export: a raw frame handler, a MessagePort, an Fs, or an FsTree. */
+export type P9ExportSource = P9RawHandler | P9MessagePortLike | FsSource;
+
+export interface P9ExportSpec {
+	/** Raw 9P2000.L frame handler, MessagePort speaking the frame RPC protocol, Fs, or FsTree. */
+	source: P9ExportSource;
+	/** Refuse mutating 9P requests with EROFS. Default false. */
+	readOnly?: boolean;
+	/** How long a handler may take before the guest gets ETIMEDOUT, in ms; 0 for never. Default 30000. */
+	requestTimeout?: number;
+	/** Rewrite `Tattach`'s aname before forwarding to a raw handler or MessagePort (default `""` for MessagePort). */
+	attachAname?: string;
+	/** Maximum 9P msize advertised for a raw handler or MessagePort (default 512 KiB). */
+	maxMsize?: number;
+}
+
+/** Named pre-boot 9P2000.L exports served on vsock port 564 before the kernel runs `/init`. */
+export type P9ExportsOption = Record<string, P9ExportSource | P9ExportSpec>;
+
+export interface P9RootOption extends P9ExportSpec {
+	/** Export / attach name the guest mounts as its root (default `"linuxroot"`). */
+	aname?: string;
+	/** Guest v9fs cache mode for the 9P root (`"none"` default for host coherence, `"loose"`, or `"readahead"`). */
+	cache?: "none" | "loose" | "readahead";
+	/** First-boot seeding policy when a read-only `distro` image is also attached: `"auto"` (default), `"never"`, or `"always"`. */
+	seed?: "auto" | "never" | "always";
+	/** Additional pre-boot 9P exports served alongside the root (e.g. `{ nixstore: { source: port, readOnly: true } }`). */
+	exports?: P9ExportsOption;
+	/** Append `kw.root9p=...` to the default cmdline when `cmdline` does not already configure a 9P root. Default true. */
+	appendCmdline?: boolean;
+}
 
 export interface MountOptions {
 	/** The host answers every change with EROFS, and the guest mounts it read-only. Default false. */
@@ -130,14 +162,129 @@ export function snapshotMountMismatch(saved: MountsSnapshot | undefined, given: 
 const BOOT_TIMEOUT_MS = 120000;
 const DEFAULT_TIMEOUT_MS = 30000;
 const SPEC_KEYS = new Set(["fs", "readOnly", "timeout", "requestTimeout"]);
+const EXPORT_SPEC_KEYS = new Set(["source", "readOnly", "requestTimeout", "attachAname", "maxMsize"]);
+const RAW_HANDLER_KEYS = new Set(["handle", "attachAname", "maxMsize", "close"]);
+const ROOT9P_CACHE_MODES = new Set(["none", "loose", "readahead"]);
+const ROOT9P_SEED_MODES = new Set(["auto", "never", "always"]);
+const HAS_ROOT9P_CMDLINE = /(?:^|\s)(?:kw\.root9p=|kw\.root=9p(?:\s|$)|rootfstype=9p(?:\s|$)|yore\.root=9p(?:\s|$))/;
 
 const isFs = (v: unknown): v is Fs => !!v && typeof v === "object" && typeof (v as Fs).getattr === "function";
+const isMessagePort = (v: unknown): v is P9MessagePortLike =>
+	!!v && typeof v === "object" && typeof (v as P9MessagePortLike).postMessage === "function";
+const isRawHandler = (v: unknown): v is P9RawHandler => {
+	if (!v || typeof v !== "object" || isFs(v) || isMessagePort(v)) return false;
+	if (typeof (v as P9RawHandler).handle !== "function") return false;
+	const proto = Object.getPrototypeOf(v);
+	return proto !== Object.prototype || Object.keys(v).every((k) => RAW_HANDLER_KEYS.has(k));
+};
 
 /** An object is a { fs, ... } spec only when it has `fs` (an object) and nothing but option names, so a tree may hold a file called `fs`. */
 function isSpec(v: unknown): v is MountSpec {
 	if (!v || typeof v !== "object" || isFs(v) || !("fs" in v)) return false;
 	const fs = (v as { fs: unknown }).fs;
 	return !!fs && typeof fs === "object" && Object.keys(v).every((k) => SPEC_KEYS.has(k));
+}
+
+function isExportSpec(v: unknown): v is P9ExportSpec {
+	if (!v || typeof v !== "object" || isFs(v) || isMessagePort(v) || isRawHandler(v) || !("source" in v)) return false;
+	const src = (v as { source: unknown }).source;
+	return !!src && typeof src === "object" && Object.keys(v).every((k) => EXPORT_SPEC_KEYS.has(k));
+}
+
+function checkExportName(name: string): string {
+	if (typeof name !== "string" || !name || /[\0,\s]/.test(name) || new TextEncoder().encode(name).length > 128)
+		throw new MountError("EINVAL", `9p export name ${JSON.stringify(name)}: non-empty, no commas or whitespace, at most 128 bytes`);
+	return name;
+}
+
+/** @internal */
+export type ParsedP9Export =
+	| { name: string; kind: "raw"; handler: P9RawHandler; readOnly: boolean; timeout?: number }
+	| { name: string; kind: "fs"; fs: Fs; readOnly: boolean; timeout?: number };
+
+function normalizeExportEntry(name: string, entry: P9ExportSource | P9ExportSpec): ParsedP9Export {
+	const clean = checkExportName(name);
+	const spec: P9ExportSpec = isExportSpec(entry) ? entry : { source: entry as P9ExportSource };
+	const src = spec.source;
+	if (isMessagePort(src)) {
+		const handler = p9PortHandler(src, {
+			attachAname: spec.attachAname ?? "",
+			maxMsize: spec.maxMsize,
+			requestTimeout: spec.requestTimeout,
+		});
+		return { name: clean, kind: "raw", handler, readOnly: !!spec.readOnly, timeout: spec.requestTimeout };
+	}
+	if (isRawHandler(src)) {
+		const handler: P9RawHandler = spec.attachAname !== undefined || spec.maxMsize !== undefined
+			? {
+				handle: (frame) => src.handle(frame),
+				attachAname: spec.attachAname ?? src.attachAname,
+				maxMsize: spec.maxMsize ?? src.maxMsize,
+				close: src.close ? () => src.close!() : undefined,
+			}
+			: src;
+		return { name: clean, kind: "raw", handler, readOnly: !!spec.readOnly, timeout: spec.requestTimeout };
+	}
+	return { name: clean, kind: "fs", fs: toFs(src), readOnly: !!spec.readOnly, timeout: spec.requestTimeout };
+}
+
+/** @internal Validate `root9p` and `p9Exports` before boot. */
+export function parseP9Exports(
+	root9p: P9RootOption | undefined,
+	p9Exports: P9ExportsOption | undefined,
+	vsock: boolean,
+): ParsedP9Export[] {
+	const out: ParsedP9Export[] = [];
+	const seen = new Set<string>();
+	const add = (name: string, entry: P9ExportSource | P9ExportSpec) => {
+		const item = normalizeExportEntry(name, entry);
+		if (seen.has(item.name)) throw new MountError("EINVAL", `duplicate 9p export name ${JSON.stringify(item.name)}`);
+		seen.add(item.name);
+		out.push(item);
+	};
+	if (root9p) {
+		const aname = checkExportName(root9p.aname ?? "linuxroot");
+		if (root9p.cache !== undefined && !ROOT9P_CACHE_MODES.has(root9p.cache))
+			throw new MountError("EINVAL", `root9p.cache ${JSON.stringify(root9p.cache)}: expected "none", "loose", or "readahead"`);
+		if (root9p.seed !== undefined && !ROOT9P_SEED_MODES.has(root9p.seed))
+			throw new MountError("EINVAL", `root9p.seed ${JSON.stringify(root9p.seed)}: expected "auto", "never", or "always"`);
+		if (root9p.maxMsize !== undefined && (!Number.isInteger(root9p.maxMsize) || root9p.maxMsize < 4096 || root9p.maxMsize > 4 * 1024 * 1024))
+			throw new MountError("EINVAL", `root9p.maxMsize ${root9p.maxMsize}: expected an integer in 4096..4194304`);
+		add(aname, {
+			source: root9p.source,
+			readOnly: root9p.readOnly,
+			requestTimeout: root9p.requestTimeout,
+			attachAname: root9p.attachAname,
+			maxMsize: root9p.maxMsize,
+		});
+		if (root9p.exports) {
+			for (const [name, entry] of Object.entries(root9p.exports)) add(name, entry);
+		}
+	}
+	if (p9Exports) {
+		for (const [name, entry] of Object.entries(p9Exports)) add(name, entry);
+	}
+	if (out.length && !vsock)
+		throw new MountError("ENODEV", "createKernel({ root9p / p9Exports }) needs the vsock device (the 9p server runs over it); it was turned off (vsock: false)");
+	return out;
+}
+
+/** @internal Build the kernel cmdline tokens for `root9p` (empty string if disabled or omitted). */
+export function root9pCmdlineSuffix(root9p: P9RootOption | undefined): string {
+	if (!root9p || root9p.appendCmdline === false) return "";
+	const aname = checkExportName(root9p.aname ?? "linuxroot");
+	const parts = [`kw.root9p=${aname}`];
+	if (root9p.cache) parts.push(`kw.root9p.cache=${root9p.cache}`);
+	if (root9p.maxMsize !== undefined) parts.push(`kw.root9p.msize=${root9p.maxMsize}`);
+	if (root9p.seed) parts.push(`kw.root9p.seed=${root9p.seed}`);
+	if (root9p.readOnly) parts.push("ro");
+	return parts.join(" ");
+}
+
+/** @internal Append `suffix` to `cmdline` unless `cmdline` already configures a 9P root. */
+export function applyRoot9pCmdline(cmdline: string, suffix: string | undefined): string {
+	if (!suffix || HAS_ROOT9P_CMDLINE.test(cmdline)) return cmdline;
+	return cmdline ? `${cmdline} ${suffix}` : suffix;
 }
 
 /** @internal An FsSource as an Fs (a tree becomes a MemoryFs). */
@@ -234,6 +381,7 @@ export class MountTable {
 	#log: (msg: string) => void;
 	#server: P9Server | undefined;
 	#mounts = new Map<string, MountHandle>();
+	#preboot: P9Export[] = [];
 	/** createKernel's mounts while they run: rejects with the first failure. */
 	#boot: Promise<unknown> | undefined;
 	#down = false;
@@ -247,6 +395,36 @@ export class MountTable {
 		return this.#mounts;
 	}
 
+	/** Pre-boot 9P exports registered before the kernel started (e.g. `root9p` / `p9Exports`). */
+	get prebootExports(): readonly P9Export[] {
+		return this.#preboot;
+	}
+
+	/**
+	 * Register pre-boot named 9P exports on vsock port 564 before the kernel
+	 * starts executing `/init`, so early initramfs `kwbox 9p <aname> /mnt`
+	 * connects on the first attempt with zero race condition.
+	 */
+	serveExports(list: readonly ParsedP9Export[]): void {
+		if (!list.length) return;
+		const vsock = this.#vsock;
+		if (!vsock) throw new MountError("ENODEV", "pre-boot 9p exports need the vsock device, which this instance has not: it was created with vsock: false");
+		if (this.#down) throw new MountError("ECONNABORTED", "the kernel exited");
+		if (!this.#server) {
+			try {
+				this.#server = serve9p(vsock, this.#log);
+			} catch (e) {
+				throw new MountError("EBUSY", `cannot serve 9p on vsock port ${P9_PORT}: ${(e as Error)?.message ?? e}`, e);
+			}
+		}
+		for (const item of list) {
+			const exp = item.kind === "raw"
+				? this.#server.addRaw(item.name, item.handler, { readOnly: item.readOnly, timeout: item.timeout })
+				: this.#server.add(item.fs, { name: item.name, readOnly: item.readOnly, timeout: item.timeout });
+			this.#preboot.push(exp);
+		}
+	}
+
 	/**
 	 * Why a snapshot cannot be started now, or undefined. `keep`: the
 	 * snapshot can keep mounts (inline: the 9p server runs on the kernel's
@@ -255,6 +433,7 @@ export class MountTable {
 	 * refuses, since a restored machine would not get its 9p session back.
 	 */
 	snapshotBlocker(keep = false): string | undefined {
+		if (this.#preboot.length) return `a 9p root or pre-boot 9p export is active (${this.#preboot.map((e) => e.name).join(", ")})`;
 		if (this.#boot) return "createKernel's mounts are still being mounted";
 		if (!keep && this.#mounts.size) return `host file systems are mounted (${[...this.#mounts.keys()].join(", ")}); unmount them first, or take it with commit (a worker's snapshot keeps them only then)`;
 		for (const h of this.#mounts.values()) if (h.state !== "mounted") return `${h.path} is being ${h.state === "mounting" ? "mounted" : "unmounted"}`;
@@ -421,6 +600,7 @@ export class MountTable {
 		this.#down = true;
 		for (const h of [...this.#mounts.values()]) h.state = "gone";
 		this.#mounts.clear();
+		this.#preboot = [];
 		this.#server?.close();
 	}
 }

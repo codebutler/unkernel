@@ -62,8 +62,14 @@ import { errorText } from "./output.ts";
 
 /** The 9p server's vsock port (the 9P well-known port; kw9p's). */
 export const P9_PORT = 564;
-/** The msize the server offers: the largest message, header included (kw9p asks for the same). */
+/** The msize the server offers for Fs exports: the largest message, header included (kw9p asks for the same). */
 const MSIZE = 128 * 1024;
+/** Default max msize for raw 9P2000.L handlers (e.g. an external 9P root server). */
+const RAW_DEFAULT_MSIZE = 512 * 1024;
+/** Upper safety bound on 9P message sizes. */
+const RAW_MAX_MSIZE = 4 * 1024 * 1024;
+/** Maximum export / attach name length (matches kw9p.c). */
+const MAX_EXPORT_NAME = 128;
 /** How long a handler may take before the guest gets ETIMEDOUT, in ms (MountOptions.requestTimeout). */
 const DEFAULT_TIMEOUT = 30000;
 const P9_VERSION = "9P2000.L";
@@ -95,7 +101,125 @@ function knownErrno(e: unknown): number {
 	return (typeof code === "string" && ERRNO[code]) || 0;
 }
 
-/** @internal A file system the server offers under a made-up attach name. */
+/**
+ * A raw 9P2000.L frame handler bridged directly over vsock without
+ * double-serialization through `Fs` (e.g. a dedicated worker hosting a full
+ * POSIX 9P2000.L root server).
+ */
+export interface P9RawHandler {
+	/** Handle one complete 9P2000.L request frame and return the reply frame. */
+	handle(frame: Uint8Array): MaybePromise<Uint8Array>;
+	/**
+	 * Optional aname to substitute in forwarded `Tattach` frames (e.g. `""` or
+	 * `"/"` when the guest attaches by export tag such as `"linuxroot"` and the
+	 * backend already anchors the connection to its root prefix).
+	 */
+	attachAname?: string;
+	/** Maximum 9P msize this handler accepts (default 512 KiB, capped at 4 MiB). */
+	maxMsize?: number;
+	/** Called when the last export using this handler is removed or the server closes. */
+	close?(): MaybePromise<void>;
+}
+
+/** Minimal `MessagePort` surface (browser MessagePort, Node worker_threads MessagePort, or compatible stand-in). */
+export type P9MessagePortLike =
+	| MessagePort
+	| {
+		postMessage(message: unknown, transfer?: Transferable[]): void;
+		addEventListener?(type: "message", listener: (ev: { data: unknown }) => void): void;
+		removeEventListener?(type: "message", listener: (ev: { data: unknown }) => void): void;
+		onmessage?: ((ev: { data: unknown }) => void) | null;
+		start?(): void;
+		close?(): void;
+	};
+
+export interface P9MessagePortOptions {
+	/** Aname written into forwarded `Tattach` frames (default `""`). */
+	attachAname?: string;
+	/** Maximum 9P msize advertised to the guest (default 512 KiB). */
+	maxMsize?: number;
+	/** Timeout per frame RPC in ms (0 = none; default 30000). */
+	requestTimeout?: number;
+	/** Close the underlying `MessagePort` on handler close (default false). */
+	closePort?: boolean;
+}
+
+/**
+ * Wrap a `MessagePort` speaking the transferable raw-frame RPC protocol
+ * (`{ id, op: "frame", data: ArrayBuffer }` -> `{ id, op: "frame", ok: true, data: ArrayBuffer }`
+ * or `{ id, ok: false, error }`) as a `P9RawHandler`.
+ */
+export function p9PortHandler(port: P9MessagePortLike, opts: P9MessagePortOptions = {}): P9RawHandler {
+	const timeout = opts.requestTimeout ?? DEFAULT_TIMEOUT;
+	const pending = new Map<number, { resolve: (b: Uint8Array) => void; reject: (e: Error) => void; timer?: ReturnType<typeof setTimeout> }>();
+	let nextId = 1;
+	let closed = false;
+
+	const onMessage = (ev: { data: unknown }) => {
+		const msg = ev?.data as { id?: number; op?: string; ok?: boolean; data?: ArrayBuffer | Uint8Array; error?: string } | null;
+		if (!msg || typeof msg !== "object" || typeof msg.id !== "number") return;
+		const req = pending.get(msg.id);
+		if (!req) return;
+		pending.delete(msg.id);
+		clearTimeout(req.timer);
+		if (msg.ok && msg.data) {
+			req.resolve(msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data));
+		} else {
+			req.reject(new Error(msg.error || "9p port server error"));
+		}
+	};
+
+	const useEvents = typeof port.addEventListener === "function";
+	if (useEvents) {
+		(port.addEventListener as (type: "message", listener: (ev: { data: unknown }) => void) => void)("message", onMessage);
+		port.start?.();
+	} else {
+		(port as { onmessage?: ((ev: { data: unknown }) => void) | null }).onmessage = onMessage;
+	}
+
+	return {
+		attachAname: opts.attachAname ?? "",
+		maxMsize: opts.maxMsize ?? RAW_DEFAULT_MSIZE,
+		handle(frame: Uint8Array): Promise<Uint8Array> {
+			if (closed) return Promise.reject(new FsError("ECONNABORTED", "9p message port is closed"));
+			const id = nextId++;
+			const ab = frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) as ArrayBuffer;
+			return new Promise<Uint8Array>((resolve, reject) => {
+				const entry: { resolve: (b: Uint8Array) => void; reject: (e: Error) => void; timer?: ReturnType<typeof setTimeout> } = { resolve, reject };
+				if (timeout > 0) {
+					entry.timer = setTimeout(() => {
+						if (!pending.delete(id)) return;
+						reject(new FsError("ETIMEDOUT", `9p message port did not reply within ${timeout} ms`));
+					}, timeout);
+				}
+				pending.set(id, entry);
+				try {
+					port.postMessage({ id, op: "frame", data: ab }, [ab]);
+				} catch (e) {
+					pending.delete(id);
+					clearTimeout(entry.timer);
+					reject(e instanceof Error ? e : new Error(String(e)));
+				}
+			});
+		},
+		close(): void {
+			if (closed) return;
+			closed = true;
+			const err = new FsError("ECONNABORTED", "9p message port closed");
+			for (const p of pending.values()) {
+				clearTimeout(p.timer);
+				p.reject(err);
+			}
+			pending.clear();
+			if (useEvents) (port.removeEventListener as ((type: "message", listener: (ev: { data: unknown }) => void) => void) | undefined)?.("message", onMessage);
+			else if ((port as { onmessage?: unknown }).onmessage === onMessage) (port as { onmessage?: unknown }).onmessage = null;
+			try { port.postMessage({ id: nextId++, op: "close" }, []); } catch {}
+			if (opts.closePort) try { port.close?.(); } catch {}
+		},
+	};
+}
+
+/** A file system or raw 9P export the server offers under an attach name. */
 export interface P9Export {
 	readonly name: string;
 	readonly removed: boolean;
@@ -132,10 +256,11 @@ export interface P9ExportSnapshot {
 	fids: P9FidSnapshot[];
 }
 
-/** @internal */
 export interface P9Server {
-	/** Serve `fs` (EROFS for every change with readOnly; handlers time out after `timeout` ms, 0 for never). */
-	add(fs: Fs, opts?: { readOnly?: boolean; timeout?: number }): P9Export;
+	/** Serve `fs` (optional explicit attach `name`; EROFS for every change with readOnly; handlers time out after `timeout` ms, 0 for never). */
+	add(fs: Fs, opts?: { name?: string; readOnly?: boolean; timeout?: number }): P9Export;
+	/** Serve a raw 9P2000.L frame handler under `name` without double-serialization through `Fs`. */
+	addRaw(name: string, handler: P9RawHandler, opts?: { readOnly?: boolean; timeout?: number }): P9Export;
 	/** Stop listening, reset every connection and drop every export. */
 	close(): void;
 	/** The number the next export's name gets (fs1, fs2, ...); a restore continues it. */
@@ -153,7 +278,7 @@ export interface P9Server {
 	restoreExport(fs: Fs, opts: { readOnly?: boolean; timeout?: number }, saved: P9ExportSnapshot, conn: VsockConnection): Promise<P9Export>;
 }
 
-/** @internal Listen on vsock port 564. Throws a VsockError EADDRINUSE if the port is taken. */
+/** Listen on vsock port 564. Throws a VsockError EADDRINUSE if the port is taken. */
 export function serve9p(vsock: Vsock, log: (msg: string) => void = () => {}): P9Server {
 	return new Server(vsock, log);
 }
@@ -360,27 +485,77 @@ const MSG_NAMES: Record<number, string> = {
 /** Requests a read-only export answers with EROFS (Tlopen only with write or truncate flags; Tremove apart). */
 const MUTATING = new Set([Tlcreate, Tsymlink, Tmknod, Trename, Tsetattr, Txattrcreate, Tlink, Tmkdir, Trenameat, Tunlinkat, Twrite]);
 
+function checkExportName(name: string): void {
+	if (!name || name.includes(",") || name.includes("\0") || enc.encode(name).length > MAX_EXPORT_NAME)
+		throw new FsError("EINVAL", `bad 9p export name ${JSON.stringify(name)}`);
+}
+
+interface ParsedAttach {
+	fid: number;
+	afid: number;
+	uname: Uint8Array;
+	aname: string;
+	tail: Uint8Array;
+}
+
+function parseAttachFrame(frame: Uint8Array): ParsedAttach {
+	const r = new Reader(frame);
+	const fid = r.u32();
+	const afid = r.u32();
+	const uname = r.bytes(r.u16());
+	const aname = r.str();
+	const tail = frame.subarray(r.at);
+	return { fid, afid, uname, aname, tail };
+}
+
+function rewriteAttachFrame(frame: Uint8Array, parsed: ParsedAttach, newAname: string): Uint8Array {
+	const anameBytes = enc.encode(newAname);
+	const w = new Writer(HDR + 8 + 2 + parsed.uname.length + 2 + anameBytes.length + parsed.tail.length);
+	w.u32(parsed.fid).u32(parsed.afid).u16(parsed.uname.length).bytes(parsed.uname).u16(anameBytes.length).bytes(anameBytes).bytes(parsed.tail);
+	return w.finish(Tattach, tagOf(frame));
+}
+
 // --- Server and connections -----------------------------------------------------
 
-class Export implements P9Export {
+interface BaseExport extends P9Export {
+	readonly server: Server;
+	readonly readOnly: boolean;
+	readonly timeout: number;
+	readonly reusable: boolean;
+	conn: Connection | undefined;
+	opened(c: Connection, open: boolean): void;
+}
+
+interface AnySession {
+	readonly exp: BaseExport;
+	readonly msize: number;
+	readonly busy: boolean;
+	call(frame: Uint8Array): Promise<Uint8Array | null>;
+	flush(tag: number): void;
+	destroy(): void;
+}
+
+class Export implements BaseExport {
 	readonly name: string;
 	readonly fs: Fs;
 	readonly readOnly: boolean;
 	readonly timeout: number;
+	readonly reusable: boolean;
 	readonly stats: MountStats = { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 };
-	/** The connection that attached first; it stays bound after it ends, so the export is never attached again. */
+	/** The connection that attached first; unnamed exports stay bound after it ends so they are never attached again. */
 	conn: Connection | undefined;
 	connected = false;
 	onConnection: ((connected: boolean) => void) | undefined;
 	readonly server: Server;
 	removed = false;
 
-	constructor(server: Server, name: string, fs: Fs, readOnly: boolean, timeout: number) {
+	constructor(server: Server, name: string, fs: Fs, readOnly: boolean, timeout: number, reusable = false) {
 		this.server = server;
 		this.name = name;
 		this.fs = fs;
 		this.readOnly = readOnly;
 		this.timeout = timeout;
+		this.reusable = reusable;
 	}
 
 	/** Its connection attached (true) or ended (false). */
@@ -400,12 +575,54 @@ class Export implements P9Export {
 	}
 }
 
+class RawExport implements BaseExport {
+	readonly name: string;
+	readonly handler: P9RawHandler;
+	readonly readOnly: boolean;
+	readonly timeout: number;
+	readonly attachAname: string | undefined;
+	readonly maxMsize: number;
+	readonly reusable = true;
+	readonly stats: MountStats = { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 };
+	conn: Connection | undefined;
+	connected = false;
+	onConnection: ((connected: boolean) => void) | undefined;
+	readonly server: Server;
+	removed = false;
+
+	constructor(server: Server, name: string, handler: P9RawHandler, readOnly: boolean, timeout: number) {
+		this.server = server;
+		this.name = name;
+		this.handler = handler;
+		this.readOnly = readOnly;
+		this.timeout = timeout;
+		this.attachAname = handler.attachAname;
+		this.maxMsize = Math.max(4096, Math.min(handler.maxMsize ?? RAW_DEFAULT_MSIZE, RAW_MAX_MSIZE));
+	}
+
+	opened(c: Connection, open: boolean): void {
+		if (open) this.conn = c;
+		else if (this.conn !== c || !this.connected) return;
+		this.connected = open;
+		try { this.onConnection?.(open); } catch (e) { this.server.log(`[9p] ${this.name}: onConnection threw: ${errorText(e)}`); }
+	}
+
+	remove(): void {
+		if (this.removed) return;
+		this.removed = true;
+		this.onConnection = undefined;
+		this.server.forget(this);
+		if (this.connected) this.conn!.reset();
+	}
+}
+
 class Server implements P9Server {
 	readonly log: (msg: string) => void;
 	#listener: VsockListener;
-	#exports = new Map<string, Export>();
+	#exports = new Map<string, Export | RawExport>();
 	/** Exports per backend: its close() runs when the last one goes. */
 	#users = new Map<Fs, number>();
+	#rawUsers = new Map<P9RawHandler, number>();
 	#conns = new Set<Connection>();
 	next = 1;
 	#closed = false;
@@ -419,21 +636,51 @@ class Server implements P9Server {
 		});
 	}
 
-	add(fs: Fs, opts: { readOnly?: boolean; timeout?: number } = {}): P9Export {
+	/** Largest msize accepted across active exports (128 KiB unless a raw export advertises larger). */
+	maxMsize(): number {
+		let max = MSIZE;
+		for (const e of this.#exports.values()) {
+			if (e instanceof RawExport && e.maxMsize > max) max = e.maxMsize;
+		}
+		return max;
+	}
+
+	add(fs: Fs, opts: { name?: string; readOnly?: boolean; timeout?: number } = {}): P9Export {
 		if (this.#closed) throw new FsError("ECONNABORTED", "the 9p server is closed");
-		const e = new Export(this, `fs${this.next++}`, fs, !!opts.readOnly, opts.timeout ?? DEFAULT_TIMEOUT);
+		let name: string;
+		const explicit = opts.name !== undefined;
+		if (explicit) {
+			checkExportName(opts.name!);
+			if (this.#exports.has(opts.name!)) throw new FsError("EEXIST", `export ${opts.name} exists`);
+			name = opts.name!;
+		} else {
+			do { name = `fs${this.next++}`; } while (this.#exports.has(name));
+		}
+		const e = new Export(this, name, fs, !!opts.readOnly, opts.timeout ?? DEFAULT_TIMEOUT, explicit);
 		this.#exports.set(e.name, e);
 		this.#users.set(fs, (this.#users.get(fs) ?? 0) + 1);
 		return e;
 	}
 
+	addRaw(name: string, handler: P9RawHandler, opts: { readOnly?: boolean; timeout?: number } = {}): P9Export {
+		if (this.#closed) throw new FsError("ECONNABORTED", "the 9p server is closed");
+		checkExportName(name);
+		if (this.#exports.has(name)) throw new FsError("EEXIST", `export ${name} exists`);
+		const e = new RawExport(this, name, handler, !!opts.readOnly, opts.timeout ?? DEFAULT_TIMEOUT);
+		this.#exports.set(e.name, e);
+		this.#rawUsers.set(handler, (this.#rawUsers.get(handler) ?? 0) + 1);
+		return e;
+	}
+
 	exportBusy(p: P9Export): string | undefined {
+		if (p instanceof RawExport) return "a raw 9p export cannot be snapshotted";
 		const e = p as Export;
 		if (e.removed || !e.connected || !e.conn) return "not attached";
 		return e.conn.busy();
 	}
 
 	saveExport(p: P9Export): P9ExportSnapshot {
+		if (p instanceof RawExport) throw new Error(`9p: raw export ${p.name} cannot be snapshotted`);
 		const e = p as Export;
 		return { name: e.name, ...e.conn!.save() };
 	}
@@ -455,13 +702,23 @@ class Server implements P9Server {
 		return e;
 	}
 
-	get(name: string): Export | undefined {
+	get(name: string): Export | RawExport | undefined {
 		return this.#exports.get(name);
 	}
 
-	forget(e: Export): void {
+	forget(e: Export | RawExport): void {
 		if (this.#exports.get(e.name) !== e) return;
 		this.#exports.delete(e.name);
+		if (e instanceof RawExport) {
+			const n = (this.#rawUsers.get(e.handler) ?? 1) - 1;
+			if (n > 0) {
+				this.#rawUsers.set(e.handler, n);
+				return;
+			}
+			this.#rawUsers.delete(e.handler);
+			Promise.resolve().then(() => e.handler.close?.()).catch((err) => this.log(`[9p] close: ${(err as Error)?.message ?? err}`));
+			return;
+		}
 		const n = (this.#users.get(e.fs) ?? 1) - 1;
 		if (n > 0) {
 			this.#users.set(e.fs, n);
@@ -487,7 +744,7 @@ class Connection {
 	#writer: WritableStreamDefaultWriter<Uint8Array | string>;
 	#asm: P9FrameAssembler;
 	#msize: number;
-	#session: Session | undefined;
+	#session: AnySession | undefined;
 	#queue: Array<{ frame: Uint8Array; tag: number }> = [];
 	#inFlight = 0;
 	#wake: (() => void) | undefined;
@@ -500,8 +757,9 @@ class Connection {
 		this.#server = server;
 		this.#conn = conn;
 		this.#writer = conn.writable.getWriter();
-		this.#msize = session?.msize ?? MSIZE;
-		this.#asm = new P9FrameAssembler(MSIZE);
+		const maxMsize = server.maxMsize();
+		this.#msize = session?.msize ?? maxMsize;
+		this.#asm = new P9FrameAssembler(maxMsize);
 		this.#session = session;
 		void conn.closed.then(() => { this.#gone = true; });
 	}
@@ -510,6 +768,7 @@ class Connection {
 	busy(): string | undefined {
 		if (this.#done || this.#gone) return "its connection ended";
 		if (this.#inFlight || this.#queue.length || this.#asm.buffered || this.#session?.busy) return "a request in flight";
+		if (!(this.#session instanceof Session)) return "a raw 9p session cannot be snapshotted";
 		const v = saveVsockConnection(this.#conn);
 		return typeof v === "string" ? `its connection: ${v}` : undefined;
 	}
@@ -517,7 +776,7 @@ class Connection {
 	/** At the snapshot point (busy() was undefined). */
 	save(): Omit<P9ExportSnapshot, "name"> {
 		const conn = saveVsockConnection(this.#conn);
-		if (typeof conn === "string" || !this.#session) throw new Error(`9p: cannot save the connection (${conn})`);
+		if (typeof conn === "string" || !(this.#session instanceof Session)) throw new Error(`9p: cannot save the connection (${conn})`);
 		return { conn, msize: this.#session.msize, fids: this.#session.save() };
 	}
 
@@ -561,7 +820,7 @@ class Connection {
 		if (s) {
 			const t = typeOf(frame);
 			if (t === Rlerror) s.errors++;
-			else if (t === Tread + 1) s.bytesRead += frame.length - HDR - 4;
+			else if (t === Tread + 1 && frame.length >= HDR + 4) s.bytesRead += frame.length - HDR - 4;
 		}
 		void this.#writer.write(frame).catch(() => {});
 	}
@@ -582,7 +841,7 @@ class Connection {
 		if (!session && type === Tversion) {
 			try {
 				const r = new Reader(frame);
-				this.#msize = Math.max(4096, Math.min(r.u32(), MSIZE));
+				this.#msize = Math.max(4096, Math.min(r.u32(), this.#server.maxMsize()));
 				const version = r.str();
 				this.#send(new Writer(32).u32(this.#msize).str(version.startsWith(P9_VERSION) ? P9_VERSION : "unknown").finish(Tversion + 1, tag));
 			} catch {
@@ -592,23 +851,21 @@ class Connection {
 		}
 		if (!session && type === Tattach) {
 			// The first attach binds the connection to the file system it names.
-			let exp: Export | undefined;
+			let exp: Export | RawExport | undefined;
 			try {
-				const r = new Reader(frame);
-				r.u32(), r.u32(), r.str();
-				exp = this.#server.get(r.str());
+				exp = this.#server.get(parseAttachFrame(frame).aname);
 			} catch {}
 			if (!exp || exp.removed) {
 				this.#server.log("[9p] attach to a file system that is not served");
 				this.#send(errorReply(tag, ERRNO.ENOENT!));
 				return;
 			}
-			if (exp.conn) {
+			if (exp.reusable ? exp.connected : !!exp.conn) {
 				this.#server.log(`[9p] ${exp.name}: attach from a second connection refused`);
 				this.#send(errorReply(tag, ERRNO.EBUSY!));
 				return;
 			}
-			this.#session = new Session(exp, this.#msize);
+			this.#session = exp instanceof RawExport ? new RawSession(exp, this.#msize) : new Session(exp, this.#msize);
 			exp.opened(this, true);
 			exp.stats.requests++;
 		} else if (!session) {
@@ -636,6 +893,122 @@ class Connection {
 			this.#wake = undefined;
 			w?.();
 		}
+	}
+}
+
+// --- A raw 9P2000.L pass-through session ------------------------------------------
+
+/**
+ * Forwards 9P2000.L frames straight to a `P9RawHandler` (e.g. a dedicated
+ * worker hosting a POSIX 9P2000.L root server) with no intermediate `Fs`
+ * decoding/encoding. Runs one synthetic `Tversion` before the first forwarded
+ * `Tattach`, rewrites `Tattach.aname` when `attachAname` is configured, and
+ * enforces read-only, timeouts, and `Tflush` cancellation.
+ */
+class RawSession implements AnySession {
+	readonly exp: RawExport;
+	#msize: number;
+	#pending = new Map<number, Pending>();
+	#versioned: Promise<void> | undefined;
+	#destroyed = false;
+
+	constructor(exp: RawExport, msize: number) {
+		this.exp = exp;
+		this.#msize = Math.max(4096, Math.min(msize, exp.maxMsize));
+	}
+
+	get msize(): number {
+		return this.#msize;
+	}
+
+	get busy(): boolean {
+		return this.#pending.size > 0;
+	}
+
+	#ensureVersion(): Promise<void> {
+		if (!this.#versioned) {
+			const tver = new Writer(32).u32(this.#msize).str(P9_VERSION).finish(Tversion, 0xffff);
+			this.#versioned = Promise.resolve(this.exp.handler.handle(tver)).then((reply) => {
+				if (reply instanceof Uint8Array && reply.length >= HDR + 4 && typeOf(reply) === Tversion + 1) {
+					const serverMsize = new DataView(reply.buffer, reply.byteOffset, reply.byteLength).getUint32(HDR, true);
+					if (serverMsize >= 4096 && serverMsize < this.#msize) {
+						this.exp.server.log(`[9p] ${this.exp.name}: raw backend negotiated msize ${serverMsize} (< ${this.#msize})`);
+						this.#msize = serverMsize;
+					}
+				}
+			});
+		}
+		return this.#versioned;
+	}
+
+	destroy(): void {
+		if (this.#destroyed) return;
+		this.#destroyed = true;
+		for (const p of this.#pending.values()) {
+			p.dead = true;
+			clearTimeout(p.timer);
+			p.resolve(null);
+		}
+		this.#pending.clear();
+	}
+
+	flush(tag: number): void {
+		const p = this.#pending.get(tag);
+		if (!p) return;
+		p.dead = true;
+		clearTimeout(p.timer);
+		this.#pending.delete(tag);
+		p.resolve(null);
+	}
+
+	call(frame: Uint8Array): Promise<Uint8Array | null> {
+		const type = typeOf(frame), tag = tagOf(frame);
+		if (this.#destroyed) return Promise.resolve(null);
+		return new Promise((resolve) => {
+			const state: Pending = { dead: false, resolve };
+			this.#pending.set(tag, state);
+			const timeout = this.exp.timeout;
+			if (timeout > 0) state.timer = setTimeout(() => {
+				if (state.dead) return;
+				state.dead = true;
+				this.#pending.delete(tag);
+				this.exp.server.log(`[9p] ${this.exp.name}: ${MSG_NAMES[type] ?? type}: raw handler did not answer within ${timeout} ms; the guest gets ETIMEDOUT`);
+				resolve(errorReply(tag, ERRNO.ETIMEDOUT!));
+			}, timeout);
+
+			const run = (async (): Promise<Uint8Array> => {
+				if (this.exp.readOnly) {
+					const flags = type === Tlopen && frame.length >= HDR + 8 ? new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(HDR + 4, true) : 0;
+					if (MUTATING.has(type) || type === Tremove || (type === Tlopen && (flags & O_ACCMODE || flags & O_TRUNC))) {
+						return errorReply(tag, ERRNO.EROFS!);
+					}
+				}
+				let out = frame;
+				if (type === Tattach) {
+					const parsed = parseAttachFrame(frame);
+					if (parsed.aname !== this.exp.name) return errorReply(tag, ERRNO.ENOENT!);
+					if (this.exp.attachAname !== undefined) out = rewriteAttachFrame(frame, parsed, this.exp.attachAname);
+				} else if (type === Twrite && frame.length >= HDR + 16) {
+					this.exp.stats.bytesWritten += new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(HDR + 12, true);
+				}
+				if (type !== Tversion) await this.#ensureVersion();
+				const reply = await this.exp.handler.handle(out);
+				if (!(reply instanceof Uint8Array) || reply.length < HDR) {
+					throw new FsError("EIO", "raw 9p handler returned a malformed frame");
+				}
+				return reply;
+			})();
+
+			run.then((reply) => reply, (e) => {
+				const n = knownErrno(e);
+				if (!n) this.exp.server.log(`[9p] ${this.exp.name}: ${MSG_NAMES[type] ?? type}: ${errorText(e)}`);
+				return errorReply(tag, n || ERRNO.EIO!);
+			}).then((reply) => {
+				clearTimeout(state.timer);
+				if (this.#pending.get(tag) === state) this.#pending.delete(tag);
+				if (!state.dead) resolve(reply);
+			});
+		});
 	}
 }
 

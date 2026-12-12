@@ -158,3 +158,31 @@ UNKERNEL_TEST_KERNEL=/tmp/b/unkernel.wasm UNKERNEL_TEST_DISTRO_DIR=/tmp/d pnpm t
    NAME`; `test/distro.test.ts` lists the distros it runs. Once a release
    carries it (distros.json lists every image built), `fetchDistro("NAME")`
    and `npx unkernel --distro NAME` find it.
+
+## 9P2000.L guest root (opt-in)
+
+By default, `/init` boots an attached read-only distro image (`LABEL=kwroot`)
+under an overlay root (backed by `LABEL=kwdata` or tmpfs). Passing one of
+`kw.root9p=<aname>`, `kw.root=9p`, `rootfstype=9p`, or `yore.root=9p` on the
+kernel command line switches `/init` to mount a host-served 9P2000.L root over
+AF_VSOCK (CID 2, port 564) directly onto `/mnt` via `kwbox 9p` and `pivot_root`
+into it (keeping the initramfs at `/run/kw-lower` so `/run/kw-lower/bin/busybox`
+remains intact; `kw.root=base` still takes precedence as an escape hatch):
+
+| Cmdline parameter | Effect |
+| --- | --- |
+| `kw.root9p=<aname>` | Enable 9P root using export `<aname>` (else `root=<aname>`, default `linuxroot`) |
+| `rootfstype=9p` / `yore.root=9p` / `kw.root=9p` | Enable 9P root using `kw.root9p`, `root=`, or `linuxroot` |
+| `kw.root9p.cache=none\|loose\|readahead` | Override 9P root cache mode (default `none` for host coherence) |
+| `kw.root9p.msize=<bytes>` | Override 9P message size (`4096..4194304`, e.g. `524288`) |
+| `kw.root9p.port=<port>` | Override host AF_VSOCK port (default `564`) |
+| `kw.root9p.opts=<opt,...>` / `rootflags=<opt,...>` | Extra `kwbox 9p -o` options (`cache=`, `msize=`, `xattr`/`noxattr`, `posixacl`, `metatimeout=`, `ro`/`rw`) |
+| `kw.root9p.seed=auto\|always\|never` | First-boot seeding from an attached `kwroot` image + `/kw/layer` when the writable 9P root has no init/shell (default `auto`; preserves an existing non-empty `/home`) |
+| `yore.nixstore=<tag>` (+ `yore.nixstore_flags=...`) | Optional secondary early-boot 9P mount at `/nix/store` (default `cache=loose,ro,xattr`) before `pivot_root` |
+
+`kwbox 9p NAME MOUNTPOINT [ro | rw | -o OPT[,OPT...]]` (`guest/src/kw9p.c`)
+preserves its legacy default (`cache=readahead,metatimeout=1000,noxattr,access=client,msize=131072`)
+when invoked without `-o`, omits `metatimeout` for non-`readahead` cache modes
+(which v9fs rejects with `EINVAL` for writeback modes like `loose`), and
+rejects conflicting options such as `cache=loose,metatimeout=1000` or
+`posixacl,noxattr`.
