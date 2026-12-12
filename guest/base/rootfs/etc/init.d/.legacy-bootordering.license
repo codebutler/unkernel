@@ -1,1 +1,13 @@
-Use sysv-rc directory ordering so services supplied by the overlay participate in runlevel 2.
+SPDX-License-Identifier: GPL-2.0-or-later
+Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+
+/etc/init.d/.legacy-bootordering (empty marker file in the kw layer):
+Debian's sysv-rc (/etc/init.d/rc) defaults to CONCURRENCY=makefile (startpar)
+whenever insserv's /etc/init.d/.depend.{boot,start,stop} files are non-empty
+(baked into the Debian image or generated when packages run update-rc.d).
+In makefile mode, startpar only runs services listed in .depend.start.
+Because /etc/init.d/yore-guest and /etc/rc2.d/S90yore-guest are supplied by
+the kw overlay layer rather than installed via dpkg/update-rc.d, startpar
+silently skips S90yore-guest if this marker is removed. Presence of
+.legacy-bootordering forces CONCURRENCY=none so /etc/init.d/rc executes all
+/etc/rc2.d/S[0-9][0-9]* scripts in lexical order, including overlay services.

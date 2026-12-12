@@ -11,9 +11,30 @@
 # Short-Description: Start the guest integration services
 ### END INIT INFO
 
+# Note: /etc/init.d/.legacy-bootordering is installed alongside this script
+# and /etc/rc2.d/S90yore-guest. Debian's /etc/init.d/rc switches to
+# CONCURRENCY=makefile (startpar) whenever insserv's .depend.{boot,start,stop}
+# files exist, which only starts services recorded in .depend.start. Because
+# this script comes from the kw overlay layer rather than dpkg/update-rc.d,
+# startpar would silently skip S90yore-guest unless .legacy-bootordering
+# forces legacy directory-order execution (CONCURRENCY=none).
+
 set -eu
-dir=/usr/lib/kw/yore
-logs=/run/kw-guest-services
+dir=${KW_YORE_DIR:-/usr/lib/kw/yore}
+logs=${KW_YORE_LOGS:-/run/kw-guest-services}
+cmdline_file=${KW_PROC_CMDLINE:-/proc/cmdline}
+uptime_file=${KW_PROC_UPTIME:-/proc/uptime}
+default_user_file=${KW_DEFAULT_USER_FILE:-/run/kw-default-user}
+runtime_dir=${KW_XDG_RUNTIME_DIR:-/run/user/1000}
+x11_sock_dir=${KW_X11_SOCK_DIR:-/tmp/.X11-unix}
+xwayland=${KW_XWAYLAND:-/usr/bin/Xwayland}
+dbus_poll=${KW_DBUS_POLL_SECS:-0.2}
+x11_poll=${KW_X11_POLL_SECS:-2}
+apt_boot_delay=${KW_APT_BOOT_DELAY_SECS:-60}
+apt_defer_delay=${KW_APT_DEFER_DELAY_SECS:-60}
+apt_interval=${KW_APT_INTERVAL_SECS:-3600}
+supervise_max_delay=${KW_SUPERVISE_MAX_DELAY_SECS:-60}
+supervise_stable=${KW_SUPERVISE_STABLE_SECS:-60}
 
 # Keep the first 64 KiB of the latest run. Drain excess bytes so a noisy
 # agent continues to serve even after reaching the per-file limit.
@@ -22,46 +43,120 @@ capture() {
 }
 
 supervise() (
-	agent=$1
+	name=$1
+	shift
 	delay=1
 	while :; do
-		read -r up rest < /proc/uptime
+		read -r up rest < "$uptime_file"
 		start=${up%.*}
-		runuser -u "$user" -- "$dir/$agent" 2>&1 | capture "$agent"
-		read -r up rest < /proc/uptime
-		[ $(( ${up%.*} - start )) -lt 60 ] || delay=1
+		"$@" 2>&1 | capture "$name"
+		read -r up rest < "$uptime_file"
+		[ $(( ${up%.*} - start )) -lt "$supervise_stable" ] || delay=1
 		sleep "$delay"
 		delay=$((delay * 2))
-		[ "$delay" -le 60 ] || delay=60
+		[ "$delay" -le "$supervise_max_delay" ] || delay=$supervise_max_delay
 	done
 )
 
+run_agent() {
+	runuser -u "$user" -- "$dir/$1"
+}
+
+run_dbus() {
+	dbus-uuidgen --ensure || return 1
+	install -d -m 700 -o "$user" -g "$(id -g "$user")" "$XDG_RUNTIME_DIR"
+	rm -f "$dbus_sock"
+	rc=0
+	runuser -u "$user" -- dbus-daemon --session --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS" || rc=$?
+	rm -f "$dbus_sock"
+	return "$rc"
+}
+
+run_sni() {
+	while [ ! -S "$dbus_sock" ]; do
+		sleep "$dbus_poll"
+	done
+	runuser -u "$user" -- "$dir/guest-status-notifier"
+}
+
+# Validate a :N or :N.M display string and check its Unix socket.
+display_ready() {
+	case ${1:-} in
+	:[0-9]*)
+		num=${1#:}
+		num=${num%%.*}
+		case $num in
+		''|*[!0-9]*) return 1 ;;
+		esac
+		[ -S "$x11_sock_dir/X$num" ]
+		;;
+	*) return 1 ;;
+	esac
+}
+
+# Re-resolve the active X display on every launch so late Xwayland startup
+# or wlandr/Xwayland restarts pick up the current display.
+resolve_display() {
+	disp=
+	if [ -x "$xwayland" ] && [ -r "$XDG_RUNTIME_DIR/wayland-0.x11" ]; then
+		read -r disp < "$XDG_RUNTIME_DIR/wayland-0.x11" || disp=
+		if display_ready "$disp"; then
+			printf '%s\n' "$disp"
+			return 0
+		fi
+	fi
+	if display_ready "$initial_display"; then
+		printf '%s\n' "$initial_display"
+		return 0
+	fi
+	return 1
+}
+
+run_x11_tray() {
+	disp=
+	while ! disp=$(resolve_display); do
+		sleep "$x11_poll"
+	done
+	runuser -u "$user" -- env "DISPLAY=$disp" "$dir/x11-tray-bridge"
+}
+
 case ${1:-} in
 start)
-	read -r cmdline < /proc/cmdline
+	read -r cmdline < "$cmdline_file"
 	case " $cmdline " in *" yore.user="*|*" yore.host="*) ;; *) exit 0 ;; esac
-	[ -s /run/kw-default-user ] || exit 0
-	user=$(cat /run/kw-default-user)
+	[ -s "$default_user_file" ] || exit 0
+	user=$(cat "$default_user_file")
 	mkdir "$logs" 2>/dev/null || exit 0
-	install -d -m 700 -o "$user" -g "$(id -g "$user")" /run/user/1000
-	export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
-	supervise ninepd </dev/null >/dev/null 2>&1 &
-	if dbus-uuidgen --ensure && runuser -u "$user" -- dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --fork; then
-		supervise guest-status-notifier </dev/null >/dev/null 2>&1 &
+	install -d -m 700 -o "$user" -g "$(id -g "$user")" "$runtime_dir"
+	dbus_sock=$runtime_dir/bus
+	initial_display=${DISPLAY:-}
+	export XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS="unix:path=$dbus_sock"
+	if [ -x "$dir/ninepd" ]; then
+		supervise ninepd run_agent ninepd </dev/null >/dev/null 2>&1 &
 	fi
-	# The relay publishes the local display number once the X server is ready.
-	if [ -z "${DISPLAY:-}" ] && [ -r "$XDG_RUNTIME_DIR/wayland-0.x11" ]; then
-		read -r DISPLAY < "$XDG_RUNTIME_DIR/wayland-0.x11" || :
+	if command -v dbus-daemon >/dev/null 2>&1 && command -v dbus-uuidgen >/dev/null 2>&1; then
+		supervise dbus-daemon run_dbus </dev/null >/dev/null 2>&1 &
+		if [ -x "$dir/guest-status-notifier" ]; then
+			supervise guest-status-notifier run_sni </dev/null >/dev/null 2>&1 &
+		fi
 	fi
-	case ${DISPLAY:-} in
-	:[0-9]*)
-		if [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ]; then
-			export DISPLAY
-			supervise x11-tray-bridge </dev/null >/dev/null 2>&1 &
-		fi ;;
-	esac
+	if [ -x "$dir/x11-tray-bridge" ]; then
+		supervise x11-tray-bridge run_x11_tray </dev/null >/dev/null 2>&1 &
+	fi
 	# Leave the first minute after boot to the user: a package install
 	# typed at the first prompt should not queue behind a list refresh.
-	(sleep 60; while :; do "$dir/apt-refresh" 2>&1 | capture apt; sleep 3600; done) </dev/null >/dev/null 2>&1 &
+	if [ -x "$dir/apt-refresh" ]; then
+		(
+			sleep "$apt_boot_delay"
+			while :; do
+				rc=$( { { st=0; "$dir/apt-refresh" 2>&1 || st=$?; echo "$st" >&3; } | capture apt; } 3>&1 )
+				if [ "$rc" -eq 75 ]; then
+					sleep "$apt_defer_delay"
+				else
+					sleep "$apt_interval"
+				fi
+			done
+		) </dev/null >/dev/null 2>&1 &
+	fi
 	;;
 esac

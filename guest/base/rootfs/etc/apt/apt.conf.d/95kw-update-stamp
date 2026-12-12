@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+
+// unkernel: record the time of the last successful `apt-get update` so
+// /usr/lib/kw/yore/apt-refresh judges list freshness from successful
+// updates rather than /var/lib/apt/lists directory mtime.
+APT::Update::Post-Invoke-Success { "mkdir -p /var/lib/apt/periodic && touch /var/lib/apt/periodic/update-success-stamp || true"; };

@@ -2,12 +2,110 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Refresh stale package lists once the network has a default route.
 
-ip route show default | grep -q '^default' || exit 0
-lists=/var/lib/apt/lists
-if [ -d "$lists" ] && [ -n "$(find "$lists" -maxdepth 0 -mmin -10080)" ] &&
-   [ -n "$(find "$lists" -maxdepth 1 -name '*Release' -print -quit)" ]; then exit 0; fi
+set -eu
+
+lists=${KW_APT_LISTS:-/var/lib/apt/lists}
+stamp=${KW_APT_STAMP:-/var/lib/apt/periodic/update-success-stamp}
+lock=${KW_APT_REFRESH_LOCK:-/run/kw-apt-refresh.lock}
+lock_files=${KW_APT_LOCK_FILES:-"$lists/lock /var/cache/apt/archives/lock /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock"}
+max_age_min=${KW_APT_MAX_AGE_MIN:-10080}
+
+ip route show default 2>/dev/null | grep -q '^default' || exit 0
+
+# Judge freshness from the last successful update stamp or a top-level
+# *Release/*InRelease file, never from $lists's directory mtime (which
+# changes on lock creation, partial downloads, and failed updates).
+lists_are_fresh() {
+	[ -d "$lists" ] || return 1
+	[ -n "$(find "$lists" -maxdepth 1 -type f -name '*Release' 2>/dev/null)" ] || return 1
+	if [ -f "$stamp" ] && [ -n "$(find "$stamp" -maxdepth 0 -mmin "-$max_age_min" 2>/dev/null)" ]; then
+		return 0
+	fi
+	[ -n "$(find "$lists" -maxdepth 1 -type f -name '*Release' -mmin "-$max_age_min" 2>/dev/null)" ]
+}
+
+if lists_are_fresh; then
+	exit 0
+fi
+
+# Serialize concurrent apt-refresh runs without blocking.
+if command -v flock >/dev/null 2>&1; then
+	mkdir -p "$(dirname "$lock")"
+	exec 9>"$lock"
+	if ! flock -n 9; then
+		exit 75
+	fi
+fi
+
+# Defer cleanly if another apt or dpkg process currently holds a lock.
+# apt/dpkg use POSIX fcntl locks, which lslocks reports alongside flock locks.
+apt_lock_held() {
+	if command -v lslocks >/dev/null 2>&1; then
+		locked=$(lslocks -r -n -o PATH 2>/dev/null || true)
+		for f in $lock_files; do
+			case "
+$locked
+" in
+			*"
+$f
+"*|*"
+$f (deleted)
+"*)
+				return 0
+				;;
+			esac
+		done
+		return 1
+	fi
+	if command -v flock >/dev/null 2>&1; then
+		for f in $lock_files; do
+			[ -e "$f" ] || continue
+			if ! flock -n "$f" true 2>/dev/null; then
+				return 0
+			fi
+		done
+	fi
+	return 1
+}
+
+if apt_lock_held; then
+	exit 75
+fi
+
+# Re-check freshness after acquiring the refresh lock (a concurrent user
+# update may have just finished).
+if lists_are_fresh; then
+	exit 0
+fi
+
 # The layer's /etc/apt/apt.conf.d/docker-clean replaces the container hook
 # that deleted the archive cache after an update, so this refresh no longer
 # touches the files a concurrent install is downloading. Other packages'
 # update hooks still run.
-exec apt-get -o Acquire::Retries=1 update
+errfile=$(mktemp "${TMPDIR:-/tmp}/kw-apt-refresh.XXXXXX")
+cleanup() { rm -f "$errfile"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
+rc=0
+apt-get -o Acquire::Retries=1 -o DPkg::Lock::Timeout=0 update 2>"$errfile" || rc=$?
+if [ -s "$errfile" ]; then
+	cat "$errfile" >&2
+fi
+
+if [ "$rc" -eq 0 ]; then
+	mkdir -p "$(dirname "$stamp")"
+	touch "$stamp"
+	exit 0
+fi
+
+# If another apt/dpkg grabbed a lock in the narrow window after our pre-check,
+# defer cleanly (EX_TEMPFAIL) so the caller retries sooner without leaving a
+# fresh stamp.
+if grep -Eqi 'Could not get lock|Unable to lock' "$errfile" || apt_lock_held; then
+	exit 75
+fi
+
+exit "$rc"

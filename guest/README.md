@@ -67,6 +67,15 @@ base id (`/kw/layer/usr/lib/kw-base`), `image` the image id from `NAME.id`.
 - Put the session environment that graphical apps need in `/etc/profile.d`
   and source it from the distro's `/etc/profile`. Yore starts detached apps
   as the guest account with `sh -lc`, which reads POSIX login profiles.
+- Keep `guest/base/rootfs/etc/init.d/.legacy-bootordering` alongside
+  overlay-supplied SysV init scripts (`yore-guest` / `etc/rc2.d/S90yore-guest`).
+  Debian's `/etc/init.d/rc` switches to `CONCURRENCY=makefile` (`startpar`)
+  whenever `insserv`'s `/etc/init.d/.depend.{boot,start,stop}` files are
+  non-empty, and `startpar` only runs services recorded in `.depend.start`.
+  Because overlay scripts are not registered via `dpkg`/`update-rc.d`,
+  removing `.legacy-bootordering` causes `sysv-rc` to silently skip
+  `S90yore-guest` in runlevel 2; the marker forces `CONCURRENCY=none` so
+  `/etc/init.d/rc` runs all `/etc/rc2.d/S[0-9][0-9]*` links in lexical order.
 - Build scripts are `build.sh`, pins `pins.sh`; pins live next to their
   owner (`kernel/build.sh` keeps the kernel's and the toolchain's).
 - Builds are reproducible: an identical rebuild gives byte-identical

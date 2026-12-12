@@ -377,7 +377,10 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   insserv and startpar, in `DEBIAN_PACKAGES`): kw-init runs runlevel 2
   once DHCP is done (`net wait`) and 0 or 6 before it stops everything, only when that rc
   directory has links to run; runlevel S (rcS.d) never runs, the layer's
-  rc does early boot. `/usr/sbin/runlevel` prints what kw-init writes to
+  rc does early boot. The kw layer carries `/etc/init.d/.legacy-bootordering`
+  so `/etc/init.d/rc` uses lexical `/etc/rc2.d/S*` ordering (`CONCURRENCY=none`)
+  rather than `startpar`'s `.depend.start`, ensuring overlay-supplied services
+  like `S90yore-guest` are not skipped when `insserv` dependency files exist. `/usr/sbin/runlevel` prints what kw-init writes to
   `/run/kw-runlevel` (`N 2`), so that a package's invoke-rc.d starts its
   service on install (`apt-get install cron`: running, and started at
   every boot with a data disk). sudo's script is disabled (it only resets
