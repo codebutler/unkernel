@@ -23,7 +23,7 @@ import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
-import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
+import { MountTable, applyRoot9pCmdline, parseMounts, parseP9Exports, root9pCmdlineSuffix, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption, type P9ExportsOption, type P9RootOption, type ParsedP9Export } from "./mounts.ts";
 import { prepareGl, startGl, type GlHost, type GlModuleSource, type GlOption } from "./gl.ts";
 import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from "./vk.ts";
 import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
@@ -288,6 +288,25 @@ export interface CreateKernelOptions {
 	 * reject with its MountError (it is logged too). Needs vsock (the default).
 	 */
 	mounts?: MountsOption;
+	/**
+	 * Opt-in 9P2000.L-over-vsock guest root (mounts.ts): serves `source` (a raw
+	 * 9P2000.L frame handler, a `MessagePort` speaking the frame RPC protocol,
+	 * or an `Fs` / object tree) on vsock port 564 **before** the kernel starts
+	 * executing `/init`, and appends `kw.root9p=<aname>` (plus cache/msize/seed
+	 * options) to the cmdline unless `cmdline` already configures a 9P root or
+	 * `appendCmdline: false` is set. Needs vsock (the default).
+	 */
+	root9p?: P9RootOption;
+	/**
+	 * Named pre-boot 9P2000.L exports served on vsock port 564 **before** the
+	 * kernel starts executing `/init` (e.g. `{ linuxroot: rootPort, nixstore:
+	 * { source: nixStorePort, readOnly: true } }` when supplying a custom
+	 * `cmdline`). Shares the same 9P vsock listener as `mounts` and `vm.mount()`.
+	 * Needs vsock (the default).
+	 */
+	p9Exports?: P9ExportsOption;
+	/** @internal Extra cmdline suffix appended to the default cmdline (worker mode's `root9p`). */
+	cmdlineAppend?: string;
 	/**
 	 * Host commands (commands.ts): names to functions of the host that the
 	 * guest runs as programs. Each gets a link /run/kw/bin/NAME to the
@@ -779,6 +798,11 @@ export class KernelInstance implements KernelHandle {
 		return rest;
 	}
 
+	/** @internal Pre-boot 9P exports (`root9p` / `p9Exports`), registered on vsock port 564 before the kernel runs `/init`. */
+	attachExports(list: readonly ParsedP9Export[]): void {
+		this.#mounts.serveExports(list);
+	}
+
 	/** @internal createKernel's `mounts`, once the kernel runs. */
 	startMounts(list: ReturnType<typeof parseMounts>): void {
 		this.#mounts.mountAll(list);
@@ -1180,6 +1204,8 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const vopt = opts.vsock ?? true;
 	const raw = typeof vopt === "object" ? vopt.raw : undefined;
 	const mounts = parseMounts(opts.mounts, !!vopt && !raw);
+	const p9Exports = parseP9Exports(opts.root9p, opts.p9Exports, !!vopt && !raw);
+	const root9pSuffix = root9pCmdlineSuffix(opts.root9p) || opts.cmdlineAppend || "";
 	const commands = parseCommands(opts.commands, !!vopt && !raw);
 	const savedMounts = opts.restore?.devices?.vsock?.mounts;
 	// The worker's kernel (raw) resumes them with the connections its owner serves them on (keep).
@@ -1200,7 +1226,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const cameraStore = vaPrep && vaPrep.opts.camera !== false && typeof opts.camera === "object" && opts.camera.read ? new CameraFrameStore() : undefined;
 	if (opts.worker) {
 		checkWorkerOptions(platform, opts);
-		const vm = await createKernelInWorker(platform, opts, progress, glPrep?.gpu, mounts, cameraStore);
+		const vm = await createKernelInWorker(platform, opts, progress, glPrep?.gpu, mounts, cameraStore, p9Exports, root9pSuffix);
 		if (vm.serial) attachSerialBackends(vm.serial, typeof opts.serial === "object" ? opts.serial.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.bluetooth && typeof opts.bluetooth === "object" && opts.bluetooth.attach) attachBluetoothController(vm.bluetooth, opts.bluetooth.attach, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.usb) attachUsbBackends(vm.usb, typeof opts.usb === "object" ? opts.usb.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
@@ -1243,8 +1269,9 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const owned = built.disks.filter((d) => !items.includes(d));
 	if (distro?.owned) owned.push(distro.disk);
 	const disks = distro ? [distro.disk, ...built.disks] : built.disks;
-	const cmdline = opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
+	const baseCmdline = opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init");
+	const cmdline = applyRoot9pCmdline(baseCmdline, root9pSuffix);
 
 	let tailscale: TailscaleClient | undefined;
 	let net: NetDevice | undefined;
@@ -1364,6 +1391,14 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		} catch (e) {
 			instance.stop({ code: 1, reason: (e as Error).message });
 			throw new BootError("boot", `snapshot: host file systems: ${(e as Error).message}`, { cause: e });
+		}
+	}
+	if (p9Exports.length) {
+		try {
+			instance.attachExports(p9Exports);
+		} catch (e) {
+			instance.stop({ code: 1, reason: (e as Error).message });
+			throw new BootError("boot", `9p root/exports: ${(e as Error).message}`, { cause: e });
 		}
 	}
 

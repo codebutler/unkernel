@@ -42,6 +42,8 @@ export interface WorkerBootSpec {
 	/** undefined = the module's bundled initramfs (if any), null = none. */
 	initrd: WorkerSource | null | undefined;
 	cmdline?: string;
+	/** Extra cmdline tokens appended to the default cmdline when no 9P root flag is already set (`root9p`). */
+	cmdlineAppend?: string;
 	memoryMiB: number;
 	memoryFallbackMiB?: number[];
 	memory64?: boolean;

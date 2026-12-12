@@ -23,6 +23,17 @@
 #      pivot_root with this root at /run/kw-lower, /dev /proc /sys /run
 #      /data moved along and a tmpfs on /tmp.
 #
+# Opt-in 9P2000.L-over-vsock root (codebutler/pc#2562): when the kernel
+# command line has kw.root9p=<aname>, kw.root=9p, rootfstype=9p, or
+# yore.root=9p (and not kw.root=base), mount the host-served 9P root
+# directly on /mnt via `kwbox 9p` (default cache=none,xattr; tuned with
+# rootflags=, kw.root9p.cache=, kw.root9p.msize=, kw.root9p.port=,
+# kw.root9p.opts=, ro/rw), optionally seed an unseeded writable 9P root
+# from an attached kwroot distro image + /kw/layer (kw.root9p.seed=auto|
+# always|never, preserving an existing non-empty /home), optionally mount
+# yore.nixstore=<tag> on /mnt/nix/store, check it, and pivot_root with
+# this root at /run/kw-lower (preserving /run/kw-lower/bin/busybox).
+#
 # State of a distro on the data disk, in /data/distros/NAME/:
 #   upper, work          the overlay's upper and work directories
 #   lower                the image id the upper was last used with
@@ -36,45 +47,74 @@
 # watches the console for "kw-overlay: SAFE MODE:".
 #
 # /run/kw-base describes this boot for kw-overlay and data-stop (name=,
-# image=, upper=data|tmpfs|none, why=, state=, dev=, fstype=).
+# image=, upper=data|tmpfs|9p|none, why=, state=, dev=, fstype=).
 # Messages go to /run/kw-overlay.msg, notices (an image update) to
 # /run/kw-overlay.note; /usr/lib/kw/welcome prints them.
 
-export PATH=/bin
+R=${KW_INIT_ROOT:-}
+export PATH=${KW_INIT_PATH:-/bin}
+kwbox=${KW_INIT_KWBOX:-/usr/bin/kwbox}
+busybox=${KW_INIT_BUSYBOX:-/bin/busybox}
 umask 022
-msg=/run/kw-overlay.msg
-mount -t devtmpfs devtmpfs /dev
-mount -t proc -o nosuid,nodev,noexec proc /proc
-mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
-mount -t tmpfs -o nosuid,nodev,mode=755 tmpfs /run
+msg=$R/run/kw-overlay.msg
+mount -t devtmpfs devtmpfs "$R/dev"
+mount -t proc -o nosuid,nodev,noexec proc "$R/proc"
+mount -t sysfs -o nosuid,nodev,noexec sysfs "$R/sys"
+mount -t tmpfs -o nosuid,nodev,mode=755 tmpfs "$R/run"
 
-say() { echo "$*" >> $msg; }
+say() { echo "$*" >> "$msg"; }
 now() { date +%Y%m%d-%H%M%S; }
 syncdata() { sync -f "$st" 2>/dev/null || sync; }
 name= img= dev= fstype= st= why= ut= data= upper= work=
 
 state() {
-	printf '%s\n' "name=$name" "image=$img" "upper=$ut" "why=$why" "state=$st" "dev=$dev" "fstype=$fstype" > /run/kw-base
+	printf '%s\n' "name=$name" "image=$img" "upper=$ut" "why=$why" "state=$st" "dev=$dev" "fstype=$fstype" > "$R/run/kw-base"
 }
 
 # base_shell REASON: a shell on the base itself (no distro root).
 base_shell() {
-	mountpoint -q /mnt && umount /mnt
-	mountpoint -q /kw/tmp && umount /kw/tmp
+	mountpoint -q "$R/mnt/nix/store" && umount "$R/mnt/nix/store"
+	mountpoint -q "$R/mnt" && umount "$R/mnt"
+	mountpoint -q "$R/kw/tmp" && umount "$R/kw/tmp"
 	ut=none why=$1
 	state
 	# The kw layer's scripts find busybox at /run/kw-lower/bin.
-	ln -s / /run/kw-lower
-	exec /bin/busybox init
+	[ -e "$R/run/kw-lower" ] || ln -s / "$R/run/kw-lower"
+	exec "$busybox" init
 }
 
-mode= reset=
-for a in $(cat /proc/cmdline); do
-	case $a in kw.root=*) mode=${a#kw.root=} ;; yore.reset=system) reset=1 ;; esac
+mode= reset= root9p= root_arg= rootfstype= rootflags= rootro=
+root9p_cache= root9p_msize= root9p_port= root9p_opts= root9p_seed=auto
+nixstore= nixstore_aname= nixstore_flags= init_bin=
+for a in $(cat "$R/proc/cmdline"); do
+	case $a in
+	kw.root=*) mode=${a#kw.root=} ;;
+	kw.root9p=*) root9p=${a#kw.root9p=} ;;
+	kw.root9p.cache=*) root9p_cache=${a#kw.root9p.cache=} ;;
+	kw.root9p.msize=*) root9p_msize=${a#kw.root9p.msize=} ;;
+	kw.root9p.port=*) root9p_port=${a#kw.root9p.port=} ;;
+	kw.root9p.opts=*) root9p_opts=${a#kw.root9p.opts=} ;;
+	kw.root9p.seed=*) root9p_seed=${a#kw.root9p.seed=} ;;
+	root=*) root_arg=${a#root=} ;;
+	rootfstype=*) rootfstype=${a#rootfstype=} ;;
+	rootflags=*) rootflags=${a#rootflags=} ;;
+	ro) rootro=ro ;;
+	rw) rootro=rw ;;
+	init=*) init_bin=${a#init=} ;;
+	yore.root=*) [ "${a#yore.root=}" = 9p ] && [ -z "$mode" ] && mode=9p ;;
+	yore.nixstore=*) nixstore=${a#yore.nixstore=} ;;
+	yore.nixstore_aname=*) nixstore_aname=${a#yore.nixstore_aname=} ;;
+	yore.nixstore_flags=*) nixstore_flags=${a#yore.nixstore_flags=} ;;
+	yore.reset=system) reset=1 ;;
+	esac
 done
 case $mode in
-'' | initramfs | base) ;;
-*) say "kw-overlay: ignoring kw.root=$mode (known: initramfs, base)"; mode= ;;
+'' | initramfs | base | 9p) ;;
+*) say "kw-overlay: ignoring kw.root=$mode (known: initramfs, base, 9p)"; mode= ;;
+esac
+case $init_bin in
+'' | /*) ;;
+*) say "kw-overlay: ignoring non-absolute init=$init_bin"; init_bin= ;;
 esac
 
 # bylabel LABEL: the block device whose ext4 or erofs volume label is LABEL,
@@ -85,9 +125,9 @@ esac
 # kind.
 bylabel() {
 	local b
-	for b in /sys/class/block/wd*; do
+	for b in "$R"/sys/class/block/wd*; do
 		[ -e "$b" ] || continue
-		b=/dev/${b##*/}
+		b=$R/dev/${b##*/}
 		[ "$(dd if="$b" bs=8 skip=143 count=2 2>/dev/null | tr -d '\0')" = "$1" ] && { found=$b ft=ext4; return 0; }
 		[ "$(dd if="$b" bs=8 skip=136 count=2 2>/dev/null | tr -d '\0')" = "$1" ] && { found=$b ft=erofs; return 0; }
 	done
@@ -99,12 +139,12 @@ bylabel() {
 if bylabel kwdata; then
 	d=$found
 	o=noatime,commit=1
-	[ "$(cat /sys/class/block/${d#/dev/}/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard
-	if mount -t ext4 -o $o "$d" /data; then
+	[ "$(cat "$R/sys/class/block/${d##*/}/queue/discard_max_bytes" 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard
+	if mount -t ext4 -o $o "$d" "$R/data"; then
 		data=1
-		[ "$(stat -c %u:%g /data)" = 0:0 ] || chown 0:0 /data
+		[ "$(stat -c %u:%g "$R/data")" = 0:0 ] || chown 0:0 "$R/data"
 		# A disk the host made larger (the page's Disk size): the file system fills it.
-		g=$(/usr/bin/kwbox growfs "$d" /data 2>&1)
+		g=$("$kwbox" growfs "$d" "$R/data" 2>&1)
 		[ -z "$g" ] || say "kw-data: $g"
 		sysctl -q -w vm.dirty_expire_centisecs=100 vm.dirty_writeback_centisecs=100
 	else
@@ -113,87 +153,23 @@ if bylabel kwdata; then
 fi
 
 [ "$mode" = base ] && base_shell "kw.root=base on the kernel command line"
-bylabel kwroot || base_shell "no distro image (no disk labelled kwroot)"
-dev=$found
-for t in $ft erofs ext4; do
-	mount -t "$t" -o ro "$dev" /kw/distro 2>/dev/null && { fstype=$t; break; }
-done
-[ -n "$fstype" ] || base_shell "the distro image $dev (LABEL=kwroot) does not mount as erofs or ext4"
-IFS= read -r name 2>/dev/null < /kw/distro/usr/lib/kw-distro
-case $name in
-'' | *[!a-z0-9]*)
-	say "kw-overlay: the image has no valid /usr/lib/kw-distro ('$name'), so its changes cannot be kept"
-	name= ;;
-esac
-IFS= read -r img 2>/dev/null < /kw/distro/usr/lib/kw-image
 
-# safe REASON: this boot on a tmpfs upper.
-safe() {
-	say "kw-overlay: SAFE MODE: $1"
-	say "  This boot runs the plain $name image (changes stay in memory). Your"
-	say "  changes to the root are kept, unmounted, in $st/upper; nothing was deleted."
-	say "  Fix them there and reboot: each boot checks again."
-	say "  kw-overlay status    what happened"
-	say "  kw-overlay discard   set them aside and start over from the image"
-	why="safe mode: $1" upper=
-}
-
-# The data upper of this distro (a pending discard first).
-data_upper() {
-	mkdir -p "$st" || { why="cannot create $st"; return; }
-	if [ -e "$st/discard" ]; then
-		old=$st/discarded-$(now) i=1
-		while [ -e "$old" ]; do i=$((i + 1)) old=$st/discarded-$(now)-$i; done
-		mkdir -p "$old"
-		mv "$st/upper" "$st/lower" "$old/" 2>/dev/null
-		rm -rf "$st/work" "$st/discard"
-		say "kw-overlay: starting over from the image; the previous changes are in $old"
-	fi
-	mkdir -p "$st/upper" "$st/work"
-	if [ -n "$reset" ]; then
-		for d in /data/distros "$st" "$st/upper" "$st/work"; do
-			[ ! -L "$d" ] || { safe "unsafe reset directory $d"; return; }
-		done
-		for d in "$st/upper" "$st/work"; do
-			for entry in "$d"/* "$d"/.[!.]* "$d"/..?*; do
-				[ "$entry" != "$st/upper/home" ] || continue
-				rm -rf "$entry" || { safe "cannot reset $entry"; return; }
-			done
-		done
-		syncdata
-	fi
-	was=$(cat "$st/lower" 2>/dev/null)
-	if [ "$was" != "$img" ]; then
-		if [ -n "$was" ]; then
-			echo "$name image updated: $img" >> /run/kw-overlay.note
-			echo "$(date -Iseconds) $was -> $img" >> "$st/history"
-		fi
-		echo "$img" > "$st/lower"
-		syncdata
-	fi
-	upper=$st/upper work=$st/work
-}
-
-# root UPPER WORK: mount the overlay at /mnt.
-root() {
-	mount -t overlay overlay -o "lowerdir=/kw/layer:/kw/distro,upperdir=$1,workdir=$2,redirect_dir=off,index=off,xino=off,metacopy=off" /mnt
-}
-# Whether the merged root can boot: its /bin/sh runs (a broken shell or C
-# library shows up here), its init (kw-init, else /sbin/init) is
-# executable, and that init does not run /usr/bin/kwtty (an image, or an
+# Whether the mounted root at /mnt can boot: its /bin/sh runs (a broken shell or
+# C library shows up here), its init (explicit init=, kw-init, else /sbin/init)
+# is executable, and that init does not run /usr/bin/kwtty (an image, or an
 # inittab or kw-init in the upper layer, from before kwbox: this base has
 # no such file, so there would be no console shell and no kwtty serve).
 # Sets $bad.
 check() {
 	bad=
-	if chroot /mnt /bin/sh -c '[ -x /usr/local/sbin/kw-init ] || [ -x /sbin/init ]' 2>/dev/null; then
-		grep -qs '^[^#]*/usr/bin/kwtty' /mnt/usr/local/sbin/kw-init /mnt/etc/inittab || return 0
+	if chroot "$R/mnt" /bin/sh -c '([ -n "$1" ] && [ -x "$1" ]) || [ -x /usr/local/sbin/kw-init ] || [ -x /sbin/init ]' _ "$init_bin" 2>/dev/null; then
+		grep -qs '^[^#]*/usr/bin/kwtty' "$R/mnt/usr/local/sbin/kw-init" "$R/mnt/etc/inittab" 2>/dev/null || return 0
 		bad="its init runs /usr/bin/kwtty, from before kwbox (now /usr/bin/kwbox tty)"
 		return 1
 	fi
-	if chroot /mnt /bin/sh -c : 2>/dev/null; then
+	if chroot "$R/mnt" /bin/sh -c : 2>/dev/null; then
 		bad="/sbin/init is missing or not executable"
-	elif [ -e /mnt/bin/sh ] || [ -L /mnt/bin/sh ]; then
+	elif [ -e "$R/mnt/bin/sh" ] || [ -L "$R/mnt/bin/sh" ]; then
 		bad="/bin/sh does not run"
 	else
 		bad="/bin/sh is missing"
@@ -201,49 +177,219 @@ check() {
 	return 1
 }
 
-if [ -z "$data" ]; then
-	why="no data disk"
-elif [ -z "$name" ]; then
-	why="the image names no distro"
-elif [ "$mode" = initramfs ]; then
-	st=/data/distros/$name why="kw.root=initramfs"
-	say "kw-overlay: kw.root=initramfs: the plain image this time; your root changes stay in $st/upper, unmounted"
-else
-	st=/data/distros/$name
-	data_upper
-fi
-if [ -n "$upper" ]; then
-	if ! root "$upper" "$work"; then
-		safe "the overlay could not be mounted (see dmesg)"
-	elif ! check; then
-		umount /mnt
-		safe "$bad with your changes (a broken shell, C library or init?)"
-	else
-		ut=data
+boot_root9p() {
+	if [ -z "$root9p" ]; then
+		case $root_arg in
+		'' | /dev/*) root9p=linuxroot ;;
+		*) root9p=$root_arg ;;
+		esac
 	fi
-fi
-if [ -z "$ut" ]; then
-	ut=tmpfs
-	mount -t tmpfs -o mode=755 tmpfs /kw/tmp && mkdir /kw/tmp/upper /kw/tmp/work &&
-		root /kw/tmp/upper /kw/tmp/work || base_shell "the overlay of the $name image could not be mounted (see dmesg)"
-	check || base_shell "the $name image cannot boot: $bad"
+	case $root9p_seed in
+	auto | 1 | always | force | never | 0) ;;
+	*) say "kw-root9p: ignoring kw.root9p.seed=$root9p_seed (known: auto, always, never)"; root9p_seed=auto ;;
+	esac
+
+	opts="cache=none,xattr"
+	[ -z "$rootro" ] || opts="$opts,$rootro"
+	[ -z "$rootflags" ] || opts="$opts,$rootflags"
+	[ -z "$root9p_opts" ] || opts="$opts,$root9p_opts"
+	[ -z "$root9p_cache" ] || opts="$opts,cache=$root9p_cache"
+	[ -z "$root9p_msize" ] || opts="$opts,msize=$root9p_msize"
+	[ -z "$root9p_port" ] || opts="$opts,port=$root9p_port"
+
+	err=$("$kwbox" 9p "$root9p" "$R/mnt" -o "$opts" 2>&1) || {
+		say "kw-root9p: failed to mount 9p root '$root9p': $err"
+		base_shell "cannot mount 9p root '$root9p': $err"
+	}
+
+	is_ro=
+	old_ifs=$IFS; IFS=,
+	for opt in $opts; do
+		case $opt in ro) is_ro=1 ;; rw) is_ro= ;; esac
+	done
+	IFS=$old_ifs
+
+	need_seed=
+	if [ "$root9p_seed" = always ] || [ "$root9p_seed" = force ]; then
+		need_seed=1
+	elif [ "$root9p_seed" != never ] && [ "$root9p_seed" != 0 ]; then
+		if [ ! -e "$R/mnt/usr/local/sbin/kw-init" ] && [ ! -e "$R/mnt/sbin/init" ] && [ ! -e "$R/mnt/bin/sh" ] &&
+		   { [ -z "$init_bin" ] || [ ! -e "$R/mnt$init_bin" ]; }; then
+			need_seed=1
+		fi
+	fi
+	if [ -n "$need_seed" ]; then
+		if [ -n "$is_ro" ]; then
+			say "kw-root9p: 9p root '$root9p' is unseeded but mounted read-only; skipping seed"
+		elif bylabel kwroot; then
+			sdev=$found sfstype=
+			for t in $ft erofs ext4; do
+				mount -t "$t" -o ro "$sdev" "$R/kw/distro" 2>/dev/null && { sfstype=$t; break; }
+			done
+			if [ -n "$sfstype" ]; then
+				keep_home=
+				[ -d "$R/mnt/home" ] && [ -n "$(ls -A "$R/mnt/home" 2>/dev/null)" ] && keep_home=1
+				for entry in "$R/kw/distro"/* "$R/kw/distro"/.[!.]* "$R/kw/distro"/..?*; do
+					[ -e "$entry" ] || [ -L "$entry" ] || continue
+					base=${entry#"$R/kw/distro/"}
+					[ "$base" = home ] && [ -n "$keep_home" ] && continue
+					cp -af "$entry" "$R/mnt/" || {
+						umount "$R/kw/distro" 2>/dev/null
+						base_shell "failed to seed 9p root '$root9p' from $sdev ($base)"
+					}
+				done
+				for entry in "$R/kw/layer"/* "$R/kw/layer"/.[!.]* "$R/kw/layer"/..?*; do
+					[ -e "$entry" ] || [ -L "$entry" ] || continue
+					cp -af "$entry" "$R/mnt/" || {
+						umount "$R/kw/distro" 2>/dev/null
+						base_shell "failed to seed kw layer into 9p root '$root9p'"
+					}
+				done
+				sname=
+				IFS= read -r sname 2>/dev/null < "$R/kw/distro/usr/lib/kw-distro"
+				umount "$R/kw/distro" 2>/dev/null
+				say "kw-root9p: seeded ${sname:-distro} into 9p root '$root9p'"
+			else
+				say "kw-root9p: distro image $sdev (LABEL=kwroot) could not be mounted to seed 9p root '$root9p'"
+			fi
+		fi
+	fi
+
+	if [ -n "$nixstore" ]; then
+		[ -d "$R/mnt/nix/store" ] || mkdir -p "$R/mnt/nix/store" || base_shell "cannot create /nix/store on 9p root '$root9p'"
+		nopts="cache=loose,ro,xattr"
+		[ -z "$nixstore_flags" ] || nopts="$nopts,$nixstore_flags"
+		[ -z "$root9p_port" ] || nopts="$nopts,port=$root9p_port"
+		nerr=$("$kwbox" 9p "$nixstore" "$R/mnt/nix/store" -o "$nopts" 2>&1) || {
+			say "kw-root9p: failed to mount nixstore '$nixstore' on /nix/store: $nerr"
+			base_shell "cannot mount 9p nixstore '$nixstore': $nerr"
+		}
+	fi
+
+	check || base_shell "the 9p root '$root9p' cannot boot: $bad"
+	IFS= read -r name 2>/dev/null < "$R/mnt/usr/lib/kw-distro"
+	case $name in '' | *[!a-z0-9]*) name= ;; esac
+	IFS= read -r img 2>/dev/null < "$R/mnt/usr/lib/kw-image"
+	ut=9p dev="kw9p:$root9p" fstype=9p why="9p root ($root9p)"
+}
+
+if [ -n "$root9p" ] || [ "$mode" = 9p ] || [ "$rootfstype" = 9p ]; then
+	boot_root9p
+else
+	bylabel kwroot || base_shell "no distro image (no disk labelled kwroot)"
+	dev=$found
+	for t in $ft erofs ext4; do
+		mount -t "$t" -o ro "$dev" "$R/kw/distro" 2>/dev/null && { fstype=$t; break; }
+	done
+	[ -n "$fstype" ] || base_shell "the distro image $dev (LABEL=kwroot) does not mount as erofs or ext4"
+	IFS= read -r name 2>/dev/null < "$R/kw/distro/usr/lib/kw-distro"
+	case $name in
+	'' | *[!a-z0-9]*)
+		say "kw-overlay: the image has no valid /usr/lib/kw-distro ('$name'), so its changes cannot be kept"
+		name= ;;
+	esac
+	IFS= read -r img 2>/dev/null < "$R/kw/distro/usr/lib/kw-image"
+
+	# safe REASON: this boot on a tmpfs upper.
+	safe() {
+		say "kw-overlay: SAFE MODE: $1"
+		say "  This boot runs the plain $name image (changes stay in memory). Your"
+		say "  changes to the root are kept, unmounted, in $st/upper; nothing was deleted."
+		say "  Fix them there and reboot: each boot checks again."
+		say "  kw-overlay status    what happened"
+		say "  kw-overlay discard   set them aside and start over from the image"
+		why="safe mode: $1" upper=
+	}
+
+	# The data upper of this distro (a pending discard first).
+	data_upper() {
+		mkdir -p "$st" || { why="cannot create $st"; return; }
+		if [ -e "$st/discard" ]; then
+			old=$st/discarded-$(now) i=1
+			while [ -e "$old" ]; do i=$((i + 1)) old=$st/discarded-$(now)-$i; done
+			mkdir -p "$old"
+			mv "$st/upper" "$st/lower" "$old/" 2>/dev/null
+			rm -rf "$st/work" "$st/discard"
+			say "kw-overlay: starting over from the image; the previous changes are in $old"
+		fi
+		mkdir -p "$st/upper" "$st/work"
+		if [ -n "$reset" ]; then
+			for d in "$R/data/distros" "$st" "$st/upper" "$st/work"; do
+				[ ! -L "$d" ] || { safe "unsafe reset directory $d"; return; }
+			done
+			for d in "$st/upper" "$st/work"; do
+				for entry in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+					[ "$entry" != "$st/upper/home" ] || continue
+					rm -rf "$entry" || { safe "cannot reset $entry"; return; }
+				done
+			done
+			syncdata
+		fi
+		was=$(cat "$st/lower" 2>/dev/null)
+		if [ "$was" != "$img" ]; then
+			if [ -n "$was" ]; then
+				echo "$name image updated: $img" >> "$R/run/kw-overlay.note"
+				echo "$(date -Iseconds) $was -> $img" >> "$st/history"
+			fi
+			echo "$img" > "$st/lower"
+			syncdata
+		fi
+		upper=$st/upper work=$st/work
+	}
+
+	# root UPPER WORK: mount the overlay at /mnt.
+	root() {
+		mount -t overlay overlay -o "lowerdir=$R/kw/layer:$R/kw/distro,upperdir=$1,workdir=$2,redirect_dir=off,index=off,xino=off,metacopy=off" "$R/mnt"
+	}
+
+	if [ -z "$data" ]; then
+		why="no data disk"
+	elif [ -z "$name" ]; then
+		why="the image names no distro"
+	elif [ "$mode" = initramfs ]; then
+		st=$R/data/distros/$name why="kw.root=initramfs"
+		say "kw-overlay: kw.root=initramfs: the plain image this time; your root changes stay in $st/upper, unmounted"
+	else
+		st=$R/data/distros/$name
+		data_upper
+	fi
+	if [ -n "$upper" ]; then
+		if ! root "$upper" "$work"; then
+			safe "the overlay could not be mounted (see dmesg)"
+		elif ! check; then
+			umount "$R/mnt"
+			safe "$bad with your changes (a broken shell, C library or init?)"
+		else
+			ut=data
+		fi
+	fi
+	if [ -z "$ut" ]; then
+		ut=tmpfs
+		mount -t tmpfs -o mode=755 tmpfs "$R/kw/tmp" && mkdir "$R/kw/tmp/upper" "$R/kw/tmp/work" &&
+			root "$R/kw/tmp/upper" "$R/kw/tmp/work" || base_shell "the overlay of the $name image could not be mounted (see dmesg)"
+		check || base_shell "the $name image cannot boot: $bad"
+	fi
 fi
 state
 
-# The base root is a lower layer now (/kw/layer): it must not change.
-mount -o remount,ro / || say "kw-overlay: cannot make the base root read-only"
-for m in dev proc sys run; do mount --move /$m /mnt/$m; done
-[ -z "$data" ] || mount --move /data /mnt/data
-mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /mnt/tmp
-mkdir -p /mnt/run/kw-lower
-if ! cd /mnt || ! pivot_root . run/kw-lower; then
-	cd /
-	for m in dev proc sys run; do mount --move /mnt/$m /$m; done
-	[ -z "$data" ] || mount --move /mnt/data /data
-	umount /mnt/tmp
-	mount -o remount,rw /
-	base_shell "pivot_root into the overlay failed"
+# The base root is a lower layer now (/kw/layer, and /run/kw-lower/bin/busybox): it must not change.
+mount -o remount,ro "${R:-/}" || say "kw-overlay: cannot make the base root read-only"
+for m in dev proc sys run tmp; do [ -d "$R/mnt/$m" ] || mkdir -p "$R/mnt/$m"; done
+[ -z "$data" ] || [ -d "$R/mnt/data" ] || mkdir -p "$R/mnt/data"
+for m in dev proc sys run; do mount --move "$R/$m" "$R/mnt/$m"; done
+[ -z "$data" ] || mount --move "$R/data" "$R/mnt/data"
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs "$R/mnt/tmp"
+mkdir -p "$R/mnt/run/kw-lower"
+if ! cd "$R/mnt" || ! pivot_root . run/kw-lower; then
+	cd "${R:-/}"
+	for m in dev proc sys run; do mount --move "$R/mnt/$m" "$R/$m"; done
+	[ -z "$data" ] || mount --move "$R/mnt/data" "$R/data"
+	umount "$R/mnt/tmp"
+	mount -o remount,rw "${R:-/}"
+	base_shell "pivot_root into the root failed"
 fi
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-[ ! -x /usr/local/sbin/kw-init ] || exec /usr/local/sbin/kw-init
-exec /sbin/init
+export PATH=${KW_INIT_EXEC_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+exec_root=${R:+$R/mnt}
+[ -z "$init_bin" ] || [ ! -x "$exec_root$init_bin" ] || exec "$exec_root$init_bin"
+[ ! -x "$exec_root/usr/local/sbin/kw-init" ] || exec "$exec_root/usr/local/sbin/kw-init"
+exec "$exec_root/sbin/init"

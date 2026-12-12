@@ -29,7 +29,7 @@ import { UsbRemote, usbPorts, usbTransfer, type UsbOption } from "./usb.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, type HostCommand, type parseCommands } from "./commands.ts";
-import { MountTable, type FsSource, type Mount, type MountOptions, type parseMounts } from "./mounts.ts";
+import { MountTable, type FsSource, type Mount, type MountOptions, type ParsedP9Export, type parseMounts } from "./mounts.ts";
 import type { GlHost } from "./gl.ts";
 import type { VkHost } from "./vk.ts";
 import type { VaHost } from "./va.ts";
@@ -900,6 +900,11 @@ export class WorkerKernel implements KernelHandle {
 		return this.#mounts.mounts;
 	}
 
+	/** @internal Pre-boot 9P exports (`root9p` / `p9Exports`), registered on vsock port 564 before the worker boots the kernel. */
+	attachExports(list: readonly ParsedP9Export[]): void {
+		this.#mounts.serveExports(list);
+	}
+
 	/** @internal createKernel's `mounts`, once the kernel runs. */
 	startMounts(list: ReturnType<typeof parseMounts>): void {
 		this.#mounts.mountAll(this.#mountsLeft ?? list);
@@ -1195,7 +1200,7 @@ export class WorkerKernel implements KernelHandle {
  * on 2026-11-14 (.agents/js.md, Worker mode), compiling here started the
  * kernel about 20 ms sooner on Node.
  */
-export async function createKernelInWorker(platform: Platform, opts: CreateKernelOptions & { compileInWorker?: boolean; shared?: boolean; transferRestore?: boolean }, progress: (p: BootProgress) => void, gpu?: GpuRenderer, mounts: ReturnType<typeof parseMounts> = [], cameraStore?: CameraFrameStore): Promise<WorkerKernel> {
+export async function createKernelInWorker(platform: Platform, opts: CreateKernelOptions & { compileInWorker?: boolean; shared?: boolean; transferRestore?: boolean }, progress: (p: BootProgress) => void, gpu?: GpuRenderer, mounts: ReturnType<typeof parseMounts> = [], cameraStore?: CameraFrameStore, p9Exports: readonly ParsedP9Export[] = [], cmdlineAppend = ""): Promise<WorkerKernel> {
 	const { signal } = opts;
 	const src = opts.kernel ?? platform.defaultKernel();
 	const compileHere = !opts.compileInWorker && !(src instanceof WebAssembly.Module);
@@ -1232,6 +1237,14 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			throw new BootError("boot", `snapshot: host file systems: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
 	}
+	if (p9Exports.length) {
+		try {
+			vm.attachExports(p9Exports);
+		} catch (e) {
+			vm.abandon((e as Error)?.message ?? String(e));
+			throw new BootError("boot", `9p root/exports: ${(e as Error)?.message ?? e}`, { cause: e });
+		}
+	}
 	let spec: WorkerBootSpec, transfer: ArrayBuffer[];
 	let tailscale: TailscaleClient | undefined;
 	try {
@@ -1263,6 +1276,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		spec = {
 			kernel, initrd, disks, distro, net, netTunnel: tailscale?.tunnelConfig(),
 			cmdline: opts.cmdline,
+			cmdlineAppend: cmdlineAppend || undefined,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
